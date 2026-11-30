@@ -43,14 +43,15 @@ fun StatusCard(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenRecovery: () -> Unit = {},
+    controlBusy: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val (container, content) = when (protection) {
         Protection.Active -> colors.primaryContainer to colors.onPrimaryContainer
         Protection.Observe -> colors.tertiaryContainer to colors.onTertiaryContainer
-        Protection.Starting, Protection.NotConfigured, Protection.Paused ->
+        Protection.Starting, Protection.Pending, is Protection.NotConfigured, Protection.Paused ->
             colors.surfaceContainerHigh to colors.onSurface
-        is Protection.EmergencyPaused, Protection.RootMissing, Protection.ModuleMissing, is Protection.Failed, is Protection.Degraded ->
+        is Protection.EmergencyPaused, Protection.RootMissing, is Protection.Failed, is Protection.Degraded ->
             colors.errorContainer to colors.onErrorContainer
     }
     val containerColor by animateColorAsState(container, label = "statusContainer")
@@ -93,7 +94,7 @@ fun StatusCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     when (state) {
-                        Protection.Starting -> CircularProgressIndicator(
+                        Protection.Starting, Protection.Pending -> CircularProgressIndicator(
                             Modifier.size(20.dp),
                             strokeWidth = 2.dp,
                             color = contentColor,
@@ -104,12 +105,13 @@ fun StatusCard(
                     when (state) {
                         Protection.Active, Protection.Observe, is Protection.Degraded -> FilledTonalButton(
                             onClick = onPause,
+                            enabled = !controlBusy,
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = colors.surface.copy(alpha = 0.6f),
                                 contentColor = contentColor,
                             ),
                         ) { Text("暂停") }
-                        Protection.Paused -> Button(onClick = onResume) { Text("恢复") }
+                        Protection.Paused -> Button(onClick = onResume, enabled = !controlBusy) { Text("恢复") }
                         is Protection.EmergencyPaused -> Button(
                             onClick = onOpenRecovery,
                             colors = ButtonDefaults.buttonColors(
@@ -117,7 +119,7 @@ fun StatusCard(
                                 contentColor = colors.onError,
                             ),
                         ) { Text("故障恢复") }
-                        Protection.NotConfigured, Protection.RootMissing, Protection.ModuleMissing,
+                        is Protection.NotConfigured, Protection.RootMissing,
                         is Protection.Failed ->
                             Button(
                                 onClick = onRetry,
@@ -126,7 +128,7 @@ fun StatusCard(
                                     contentColor = colors.onError,
                                 ),
                             ) { Text(stringResource(R.string.action_retry)) }
-                        Protection.Starting -> Unit
+                        Protection.Starting, Protection.Pending -> Unit
                     }
                 }
             }
@@ -139,25 +141,25 @@ private fun title(state: Protection): String = when (state) {
     Protection.Active -> "已启用"
     Protection.Observe -> "观察模式"
     Protection.Starting -> "正在连接模块"
-    Protection.NotConfigured -> "等待配置"
+    Protection.Pending -> "配置待生效"
+    is Protection.NotConfigured -> "等待配置"
     is Protection.Degraded -> "部分功能不可用"
     Protection.Paused -> "已暂停"
     is Protection.EmergencyPaused -> "已锁定暂停"
     Protection.RootMissing -> "需要 Root"
-    Protection.ModuleMissing -> "模块未就绪"
     is Protection.Failed -> "模块状态异常"
 }
 
 @Composable
 private fun body(state: Protection, blockedCount: Int): String = when (state) {
     Protection.Active -> pluralStringResource(R.plurals.status_active_body, blockedCount, blockedCount)
-    Protection.Observe -> "仅记录，不拦截或停止应用。"
+    Protection.Observe -> stringResource(R.string.observe_mode_explanation)
     Protection.Starting -> "正在读取系统模块状态。"
-    Protection.NotConfigured -> "请完成引导或重新打开应用。"
-    is Protection.Degraded -> moduleProblem(state.message)
+    Protection.Pending -> "等待模块确认配置。"
+    is Protection.NotConfigured -> state.message
+    is Protection.Degraded -> state.message
     Protection.Paused -> "已暂停管控。"
     is Protection.EmergencyPaused -> "已触发紧急停用标记。请在设置 → 故障恢复中检查并解除锁定。"
     Protection.RootMissing -> "请授予 Stop Card Root 权限。"
-    Protection.ModuleMissing -> "请在 LSPosed 中启用模块，选择“系统框架”，然后重启。"
-    is Protection.Failed -> moduleProblem(state.message)
+    is Protection.Failed -> moduleProblem(state.reason)
 }

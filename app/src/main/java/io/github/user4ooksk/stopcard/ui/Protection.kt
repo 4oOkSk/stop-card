@@ -12,13 +12,13 @@ sealed interface Protection {
     data object Observe : Protection
 
     data object Starting : Protection
-    data object NotConfigured : Protection
+    data object Pending : Protection
+    data class NotConfigured(val message: String) : Protection
     data object Paused : Protection
     data class EmergencyPaused(val reason: String? = null) : Protection
     data class Degraded(val message: String) : Protection
     data object RootMissing : Protection
-    data object ModuleMissing : Protection
-    data class Failed(val message: String) : Protection
+    data class Failed(val reason: ModuleClient.FailureReason) : Protection
 
     val isActive: Boolean get() = this is Active || this is Observe
     val isEnforcing: Boolean get() = this is Active
@@ -27,15 +27,16 @@ sealed interface Protection {
         fun of(settings: AppSettings, module: ModuleClient.State, sync: ModuleClient.Synchronization = ModuleClient.Synchronization()): Protection = when (module) {
             ModuleClient.State.NoRoot -> RootMissing
             ModuleClient.State.Waiting -> Starting
-            is ModuleClient.State.Failed -> Failed(module.message)
+            is ModuleClient.State.Failed -> Failed(module.reason)
             is ModuleClient.State.Connected -> when {
                 module.module.emergencyDisabled -> EmergencyPaused(module.module.diagnosticDetails["emergency_disabled"])
-                !module.module.configLoaded -> NotConfigured
+                sync.reloadRequired || sync.error != null -> Degraded(checkNotNull(synchronizationMessage(sync)))
+                !module.module.configLoaded -> NotConfigured(moduleProblem(module.module.lastError ?: "configuration_missing"))
                 module.module.paused -> Paused
-                sync.error != null -> Degraded(sync.error)
-                !module.module.ready -> Degraded(module.module.lastError ?: "最近任务或系统强停接口尚未就绪")
-                sync.pending -> Starting
-                !settings.protectionEnabled -> Starting
+                !module.module.ready -> Degraded(moduleProblem(module.module.lastError))
+                sync.pending || !settings.protectionEnabled -> Pending
+                // The module can require observation even when local settings request enforcement.
+                settings.observeOnly && !module.module.observeOnly -> Pending
                 module.module.observeOnly -> Observe
                 else -> Active
             }

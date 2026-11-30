@@ -5,17 +5,18 @@ android {
     compileSdk = 37
     defaultConfig {
         applicationId = "io.github.user4ooksk.stopcard.test"
-        minSdk = 28
+        minSdk = 37
         targetSdk = 36
         versionCode = 1
         versionName = "1"
     }
     flavorDimensions += "role"
     productFlavors {
-        for (role in listOf("a", "b", "c")) create(role) {
+        val labels = mapOf("a" to "A", "b" to "B", "c" to "C", "sharedA" to "Shared A", "sharedB" to "Shared B")
+        for ((role, label) in labels) create(role) {
             dimension = "role"
-            applicationIdSuffix = ".$role"
-            manifestPlaceholders["probeLabel"] = "Stop Card Test ${role.uppercase()}"
+            applicationIdSuffix = ".${role.lowercase()}"
+            manifestPlaceholders["probeLabel"] = "Stop Card Test $label"
         }
     }
     compileOptions {

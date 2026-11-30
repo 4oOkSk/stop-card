@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,7 +44,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -68,12 +68,16 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.user4ooksk.stopcard.AppGraph.BackgroundOperation
 import io.github.user4ooksk.stopcard.R
 import io.github.user4ooksk.stopcard.model.RuleMode
+import io.github.user4ooksk.stopcard.ui.Protection
 import io.github.user4ooksk.stopcard.ui.apps.AppsViewModel.Filter
 import io.github.user4ooksk.stopcard.ui.components.AppIcon
 import io.github.user4ooksk.stopcard.ui.graphViewModel
@@ -83,62 +87,82 @@ import io.github.user4ooksk.stopcard.ui.graphViewModel
 fun AppsScreen(contentPadding: PaddingValues) {
     val viewModel = graphViewModel { AppsViewModel(it) }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val query by viewModel.query.collectAsStateWithLifecycle()
+    val search by viewModel.search.collectAsStateWithLifecycle()
     val filter by viewModel.filter.collectAsStateWithLifecycle()
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val editing by viewModel.editing.collectAsStateWithLifecycle()
+    val bulkSelection by viewModel.bulkSelection.collectAsStateWithLifecycle()
+    val undo by viewModel.undoNotice.collectAsStateWithLifecycle()
+    val stopResult by viewModel.stopResult.collectAsStateWithLifecycle()
+    val backgroundErrors by viewModel.backgroundErrors.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
-    var searching by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
-    var bulkMode by remember { mutableStateOf<RuleMode?>(null) }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     LaunchedEffect(notice) {
         val value = notice ?: return@LaunchedEffect
-        val result = snackbar.showSnackbar(
-            message = value.message,
-            actionLabel = if (value.undo != null) "撤销" else null,
+        snackbar.showSnackbar(
+            message = value,
             withDismissAction = true,
             duration = SnackbarDuration.Long,
         )
-        if (result == SnackbarResult.ActionPerformed) viewModel.undo(value)
-        else viewModel.dismissNotice(value)
+        viewModel.notice.compareAndSet(value, null)
     }
 
-    BackHandler(enabled = searching) {
-        searching = false
-        viewModel.query.value = ""
+    LaunchedEffect(stopResult, selected) {
+        val result = stopResult ?: return@LaunchedEffect
+        if (selected != result.packageName) {
+            snackbar.showSnackbar(result.message, withDismissAction = true, duration = SnackbarDuration.Long)
+            viewModel.stopResult.compareAndSet(result, null)
+        }
     }
+
+    BackHandler(enabled = search.expanded, onBack = viewModel::closeSearch)
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = WindowInsets(0),
-        snackbarHost = { SnackbarHost(snackbar, Modifier.padding(bottom = contentPadding.calculateBottomPadding())) },
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            Column(Modifier.padding(bottom = contentPadding.calculateBottomPadding())) {
+                undo?.let { value ->
+                    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(value.message, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            TextButton(enabled = !editing, onClick = { viewModel.undo(value) }) { Text("撤销") }
+                            IconButton(enabled = !editing, onClick = { viewModel.undoNotice.compareAndSet(value, null) }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "关闭撤销提示")
+                            }
+                        }
+                    }
+                }
+            }
+        },
         topBar = {
             TopAppBar(
                 scrollBehavior = scrollBehavior,
                 navigationIcon = {
-                    if (searching) {
-                        IconButton(onClick = { searching = false; viewModel.query.value = "" }) {
+                    if (search.expanded) {
+                        IconButton(onClick = viewModel::closeSearch) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_close_search))
                         }
                     }
                 },
                 title = {
-                    if (searching) {
-                        SearchField(query = query, onQueryChange = { viewModel.query.value = it })
+                    if (search.expanded) {
+                        SearchField(query = search.query, onQueryChange = viewModel::updateQuery)
                     } else {
                         Text(stringResource(R.string.apps_title))
                     }
                 },
                 actions = {
-                    if (!searching) {
-                        IconButton(onClick = { searching = true }) {
+                    if (!search.expanded) {
+                        IconButton(onClick = viewModel::openSearch) {
                             Icon(Icons.Rounded.Search, contentDescription = stringResource(R.string.action_search))
                         }
-                    } else if (query.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.query.value = "" }) {
+                    } else if (search.query.isNotEmpty()) {
+                        IconButton(onClick = { viewModel.updateQuery("") }) {
                             Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close_search))
                         }
                     }
@@ -157,11 +181,19 @@ fun AppsScreen(contentPadding: PaddingValues) {
                             )
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.menu_block_shown)) },
-                                onClick = { menuOpen = false; bulkMode = RuleMode.BLOCK },
+                                enabled = !state.loading && !editing,
+                                onClick = {
+                                    menuOpen = false
+                                    viewModel.openBulk(state.items, RuleMode.BLOCK)
+                                },
                             )
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.menu_allow_shown)) },
-                                onClick = { menuOpen = false; bulkMode = RuleMode.ALLOW },
+                                enabled = !state.loading && !editing,
+                                onClick = {
+                                    menuOpen = false
+                                    viewModel.openBulk(state.items, RuleMode.ALLOW)
+                                },
                             )
                         }
                     }
@@ -173,13 +205,22 @@ fun AppsScreen(contentPadding: PaddingValues) {
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 top = padding.calculateTopPadding(),
-                bottom = contentPadding.calculateBottomPadding() + 16.dp,
+                bottom = padding.calculateBottomPadding() + 16.dp,
             ),
         ) {
             item(key = "filters") {
                 FilterRow(filter = filter, counts = state.counts, onSelect = { viewModel.filter.value = it })
             }
+            val syncMessage = state.syncMessage ?: if (state.protection == Protection.Pending) "配置待生效，等待模块确认。" else null
+            if (syncMessage != null) item(key = "sync") { AppsMessage(syncMessage) }
+            if (BackgroundOperation.APPS in backgroundErrors) item(key = "apps-error") {
+                AppsMessage("应用列表更新失败，正在重试。")
+            }
+            if (BackgroundOperation.PACKAGE_WATCH in backgroundErrors) item(key = "watch-error") {
+                AppsMessage("无法监听应用安装和卸载。请在设置中查看诊断。")
+            }
             when {
+                state.loading && BackgroundOperation.APPS in backgroundErrors -> Unit
                 state.loading -> item(key = "loading") {
                     Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
@@ -187,7 +228,7 @@ fun AppsScreen(contentPadding: PaddingValues) {
                 }
                 state.items.isEmpty() -> item(key = "empty") {
                     Text(
-                        if (query.isNotBlank()) stringResource(R.string.apps_empty_search, query) else stringResource(R.string.apps_empty_filter),
+                        if (search.query.isNotBlank()) stringResource(R.string.apps_empty_search, search.query) else stringResource(R.string.apps_empty_filter),
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth().padding(48.dp),
@@ -209,7 +250,8 @@ fun AppsScreen(contentPadding: PaddingValues) {
     if (selectedItem != null) {
         AppDetailSheet(
             item = selectedItem,
-            enforcing = state.enforcing,
+            protection = state.protection,
+            syncMessage = state.syncMessage,
             viewModel = viewModel,
             onDismiss = { selected = null },
         )
@@ -219,35 +261,43 @@ fun AppsScreen(contentPadding: PaddingValues) {
         if (selected != null && !state.loading && selectedItem == null) selected = null
     }
 
-    bulkMode?.let { mode ->
-        val targets = state.items
-            .filter { !it.isProtected && if (mode == RuleMode.BLOCK) !it.managed else !it.exempt }
-            .map { it.app.packageName }
+    bulkSelection?.let { selection ->
+        val count = selection.targets.size
         AlertDialog(
-            onDismissRequest = { bulkMode = null },
+            onDismissRequest = { viewModel.bulkSelection.value = null },
             title = {
                 Text(
-                    if (mode == RuleMode.BLOCK) {
-                        pluralStringResource(R.plurals.apps_bulk_confirm_block, targets.size, targets.size)
+                    if (selection.mode == RuleMode.BLOCK) {
+                        pluralStringResource(R.plurals.apps_bulk_confirm_block, count, count)
                     } else {
-                        pluralStringResource(R.plurals.apps_bulk_confirm_allow, targets.size, targets.size)
+                        pluralStringResource(R.plurals.apps_bulk_confirm_allow, count, count)
                     }
                 )
             },
+            text = {
+                if (selection.unidentified > 0) Text("有 ${selection.unidentified} 个应用的安装身份无法确认，将跳过。")
+            },
             confirmButton = {
                 TextButton(
-                    enabled = targets.isNotEmpty() && !editing,
-                    onClick = {
-                        viewModel.decide(targets, mode)
-                        bulkMode = null
-                    },
+                    enabled = count > 0 && !editing,
+                    onClick = viewModel::confirmBulk,
                 ) { Text(stringResource(R.string.apps_bulk_confirm)) }
             },
             dismissButton = {
-                TextButton(onClick = { bulkMode = null }) { Text(stringResource(R.string.action_cancel)) }
+                TextButton(onClick = { viewModel.bulkSelection.value = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
+}
+
+@Composable
+private fun AppsMessage(message: String) {
+    Text(
+        message,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -342,7 +392,12 @@ private fun AppRow(
             )
         },
         trailingContent = {
-            Switch(checked = item.exempt, onCheckedChange = onToggle, enabled = !item.isProtected)
+            Switch(
+                checked = item.exempt,
+                onCheckedChange = onToggle,
+                enabled = !item.isProtected,
+                modifier = Modifier.semantics { contentDescription = "允许后台运行的本地规则" },
+            )
         },
     )
 }

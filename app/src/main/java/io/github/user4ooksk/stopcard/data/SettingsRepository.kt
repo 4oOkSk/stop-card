@@ -12,18 +12,55 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import io.github.user4ooksk.stopcard.model.AppSettings
 import io.github.user4ooksk.stopcard.model.ThemeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.stateIn
+import java.io.IOException
 
-class SettingsRepository(context: Context) {
+class SettingsRepository(context: Context, scope: CoroutineScope) {
+    sealed interface LoadState {
+        data object Loading : LoadState
+        data class Loaded(val settings: AppSettings) : LoadState
+        data class Failed(val message: String, val last: AppSettings? = null) : LoadState
+    }
+
     private val store: DataStore<Preferences> =
         PreferenceDataStoreFactory.create { context.preferencesDataStoreFile("settings") }
 
-    val settings: Flow<AppSettings> = store.data.map { it.toSettings() }.distinctUntilChanged()
+    val loadState: StateFlow<LoadState> = flow<LoadState> {
+        var last: AppSettings? = null
+        store.data.map { it.toSettings() }.retryWhen { cause, _ ->
+            if (cause is CancellationException) throw cause
+            if (cause !is Exception) return@retryWhen false
+            val message = if (cause is IOException) "读取设置失败" else "设置数据无效"
+            this@flow.emit(LoadState.Failed(cause.message ?: message, last))
+            delay(2_000)
+            true
+        }.collect { loaded ->
+            last = loaded
+            emit(LoadState.Loaded(loaded))
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, LoadState.Loading)
 
-    suspend fun current(): AppSettings = settings.first()
+    val settings: Flow<AppSettings> = loadState.mapNotNull {
+        when (it) {
+            LoadState.Loading -> null
+            is LoadState.Loaded -> it.settings
+            is LoadState.Failed -> it.last
+        }
+    }.distinctUntilChanged()
+
+    suspend fun current(): AppSettings = store.data.first().toSettings()
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         store.edit { prefs ->

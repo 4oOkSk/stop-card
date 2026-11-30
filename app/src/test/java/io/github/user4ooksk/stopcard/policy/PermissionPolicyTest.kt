@@ -129,6 +129,41 @@ class PermissionPolicyTest {
         assertEquals(1, p.views().single().cards)
     }
 
+    @Test fun swipingOneDocumentThenNaturallyClosingAnotherCreatesNoStop() {
+        val p = policy()
+        p.opened(a.packageName, t1, OpenSource.ACTIVITY, 10, eligible = true)
+        p.opened(a.packageName, t2, OpenSource.ACTIVITY, 11, eligible = true)
+        p.removed(t1, a.packageName, true, 12)
+        p.removed(t2, a.packageName, false, 13)
+        p.reconcile(world(), 14)
+        assertTrue(p.stops(10_000).isEmpty())
+        assertTrue(p.stops(10_500).isEmpty())
+    }
+
+    @Test fun historicCardSwipeAfterRestartDoesNotCreateStop() {
+        val p = policy()
+        val history = t1.copy(boot = "restarted")
+        p.reconcile(world(task(history), boot = "restarted"), 10)
+        p.removed(history, a.packageName, true, 11)
+        p.reconcile(world(boot = "restarted"), 12)
+        assertTrue(p.stops(20).isEmpty())
+        assertTrue(p.stops(520).isEmpty())
+    }
+
+    @Test fun olderSnapshotCannotEraseActivationOrTheNewWindow() {
+        val p = policy()
+        p.reconcile(world().copy(snapshotSeq = 1), 10)
+        p.opened(a.packageName, t1, OpenSource.ACTIVITY, 11, snapshotSeq = 3, eligible = true)
+        p.visible(a.packageName, t1, true, 12, "visible", snapshotSeq = 3, eligible = true)
+        p.reconcile(world().copy(snapshotSeq = 2, windows = emptyMap()), 13)
+        assertEquals(1, p.views().single().cards)
+        assertTrue(p.views().single().visible)
+        p.reconcile(world(task(t1)).copy(snapshotSeq = 3, windows = emptyMap()), 14)
+        assertEquals("card", p.views().single().state)
+        p.reconcile(world().copy(snapshotSeq = 2), 15)
+        assertEquals(1, p.views().single().cards)
+    }
+
     @Test fun excludedPagesAndPipAreProtectedWithoutInventingCards() {
         val p = policy(); opened(p)
         p.reconcile(world(task(visible = true, eligible = false)), 200)
@@ -195,10 +230,11 @@ class PermissionPolicyTest {
 
     @Test fun completedOperationAloneDoesNotStopItsParticipants() {
         val p = policy()
-        val flow = p.beginFlow(a.packageName, "source", target(b), 100)!!
-        p.flowActivity(flow, "service", true, 101)
-        p.flowActivity(flow, "service", false, 102)
-        p.finishFlow(flow, 103)
+        val service = target(b)
+        p.beginFlow(a.packageName, "source", service, 100)!!
+        assertTrue(p.componentStarted("service", a, service, 101))
+        assertTrue(p.componentRemoved("service", 102))
+        assertFalse(p.componentRemoved("service", 103))
         assertTrue(p.liveFlowIds().isEmpty())
         assertTrue(p.stops(100_000).isEmpty())
         assertTrue(p.entry(0, target(b), 100_001, c).allow)
@@ -209,14 +245,15 @@ class PermissionPolicyTest {
         val service = target(b, EntryKind.BIND)
         val flow = p.beginFlow(a.packageName, "source", service, 100)!!
         assertTrue(p.bind(flow, "connection", service, 101, a))
-        p.flowActivity(flow, "service-record", true, 102)
+        p.componentStarted("service-record", a, service, 102)
+        p.opened(b.packageName, t2, OpenSource.ACTIVITY, 102, eligible = true)
+        p.reconcile(world(task(t2, b.packageName)), 102)
         p.removed(t2, b.packageName, true, 103)
-        p.finishFlow(flow, 104)
         p.reconcile(world(), 100_000)
         assertTrue(p.stops(100_000).isEmpty())
         p.unbind("connection", 100_001)
         assertTrue(p.stops(150_000).isEmpty())
-        p.flowActivity(flow, "service-record", false, 150_001)
+        p.componentRemoved("service-record", 150_001)
         p.reconcile(world(), 150_002)
         assertTrue(p.stops(150_002).isEmpty())
         assertEquals(b, p.stops(150_502).single().app)
@@ -224,16 +261,19 @@ class PermissionPolicyTest {
 
     @Test fun orderedBroadcastRecordProtectsGapBetweenReceivers() {
         val p = policy()
-        val flow = p.beginFlow(a.packageName, null, target(b, EntryKind.BROADCAST), 100)!!
-        p.flowActivity(flow, "record", true, 101)
-        p.flowActivity(flow, "receiver0", true, 102)
+        val broadcast = target(b, EntryKind.BROADCAST)
+        p.beginFlow(a.packageName, null, broadcast, 100)!!
+        p.componentStarted("record", a, broadcast, 101)
+        p.componentStarted("receiver0", a, broadcast, 102)
+        p.opened(b.packageName, t2, OpenSource.ACTIVITY, 102, eligible = true)
+        p.reconcile(world(task(t2, b.packageName)), 102)
         p.removed(t2, b.packageName, true, 103)
-        p.flowActivity(flow, "receiver0", false, 104); p.finishFlow(flow, 105)
+        p.componentRemoved("receiver0", 104)
         p.reconcile(world(), 100_000)
         assertTrue(p.stops(100_000).isEmpty())
-        p.flowActivity(flow, "receiver1", true, 100_001)
-        p.flowActivity(flow, "receiver1", false, 100_002)
-        p.flowActivity(flow, "record", false, 100_003)
+        p.componentStarted("receiver1", a, broadcast, 100_001)
+        p.componentRemoved("receiver1", 100_002)
+        p.componentRemoved("record", 100_003)
         p.reconcile(world(), 100_004)
         assertTrue(p.stops(100_004).isEmpty())
         assertEquals(b, p.stops(100_504).single().app)
@@ -252,8 +292,10 @@ class PermissionPolicyTest {
         val tile = target(b, EntryKind.BIND)
         val flow = p.beginFlow(a.packageName, null, tile, 101, systemBinding = true)!!
         assertEquals(flow, p.beginFlow(a.packageName, null, tile, 102, systemBinding = true))
-        p.bind(flow, "tile", tile, 103, a); p.flowActivity(flow, "service", true, 104)
-        p.removed(t2, b.packageName, true, 105); p.finishFlow(flow, 106)
+        p.bind(flow, "tile", tile, 103, a); p.componentStarted("service", a, tile, 104)
+        p.opened(b.packageName, t2, OpenSource.ACTIVITY, 104, eligible = true)
+        p.reconcile(world(task(t2, b.packageName)), 104)
+        p.removed(t2, b.packageName, true, 105)
         p.pause(false, 100_000); p.reconcile(world(), 100_001)
         assertTrue(p.stops(100_001).isEmpty())
         assertTrue(p.systemBound(b))
@@ -335,11 +377,34 @@ class PermissionPolicyTest {
     @Test fun sharedUidNewSessionAndUnknownMemberBlockNativeStop() {
         val sibling = b.copy(uid = a.uid)
         val p = policy(); p.setApps(listOf(a, sibling, c), 2); opened(p)
+        assertTrue(p.sharedUidProtected(a, setOf(a.packageName, b.packageName)))
+        stopped(p, sibling, at = 150)
         val ticket = closing(p)
         assertTrue(p.valid(ticket, setOf(a.packageName, b.packageName)))
+        assertFalse(p.sharedUidProtected(a, setOf(a.packageName, b.packageName)))
         p.starting(b.packageName, 702)
         assertFalse(p.valid(ticket, setOf(a.packageName, b.packageName)))
         assertFalse(p.valid(ticket, setOf(a.packageName, "unknown")))
+    }
+
+    @Test fun sharedUidActiveCardBlocksStopUntilBothSiblingsArePending() {
+        val sibling = b.copy(uid = a.uid)
+        val group = setOf(a.packageName, sibling.packageName)
+        val p = policy(); p.setApps(listOf(a, sibling, c), 2)
+        p.opened(a.packageName, t1, OpenSource.LAUNCHER, 10)
+        p.opened(sibling.packageName, t2, OpenSource.LAUNCHER, 11)
+        p.reconcile(world(task(t1, a.packageName), task(t2, sibling.packageName)), 12)
+        p.removed(t1, a.packageName, true, 100)
+        p.reconcile(world(task(t2, sibling.packageName)), 101)
+        assertTrue(p.stops(102).isEmpty())
+        val ticketA = p.stops(700).single { it.app == a }
+        assertFalse(p.valid(ticketA, group))
+        p.removed(t2, sibling.packageName, true, 710)
+        p.reconcile(world(), 711)
+        p.stops(712)
+        val tickets = p.stops(1_300)
+        assertEquals(setOf(a, sibling), tickets.map { it.app }.toSet())
+        assertTrue(tickets.all { p.valid(it, group) })
     }
 
     @Test fun otherUserVisibilityAndNewBootDoNotReuseOldPolicyState() {
@@ -375,25 +440,82 @@ class PermissionPolicyTest {
         assertNull(p.manual(a.packageName)); assertNull(p.manual(b.packageName))
     }
 
-    @Test fun cachedPriorityProtectsActiveSessionsAndEndsOnPause() {
-        val p = policy(); opened(p)
-        val group = setOf(a.packageName, b.packageName)
-        assertFalse(p.keepAlive(group)); p.beginFlow(a.packageName, null, target(b), 150)
-        assertTrue(p.keepAlive(group)); p.pause(true, 151); assertFalse(p.keepAlive(group))
-    }
-
     @Test fun unrelatedUnbindAndActivityFinishDoNotMutateFlowsWhilePendingWorkTracksDeadlines() {
         val p = policy()
         assertFalse(p.hasPendingWork())
         assertFalse(p.unbind("unrelated-conn", 50))
-        assertFalse(p.sourceActivityRemoved("unrelated-activity", 51))
+        assertFalse(p.activityFinished("unrelated-activity", 51))
         val service = target(b, EntryKind.BIND)
         val flow = p.beginFlow(a.packageName, "source-act", service, 100)!!
         assertTrue(p.hasPendingWork())
         assertTrue(p.bind(flow, "real-conn", service, 101, a))
         assertFalse(p.unbind("unrelated-conn", 102))
-        assertTrue(p.sourceActivityRemoved("source-act", 103))
+        assertTrue(p.activityFinished("source-act", 103))
         assertTrue(p.unbind("real-conn", 104))
         assertFalse(p.hasPendingWork())
+    }
+
+    @Test fun oneTargetEndsWhileAnotherTargetKeepsItsOwnLongBinding() {
+        val p = policy()
+        val service = target(b, EntryKind.BIND)
+        val provider = target(c, EntryKind.PROVIDER)
+        val flow = p.beginFlow(a.packageName, "source", service, 100)!!
+        assertTrue(p.extendFlow(flow, a.packageName, provider, 101))
+        assertTrue(p.bind(flow, "long-binding", service, 102, a))
+        assertTrue(p.componentStarted("provider", a, provider, 103))
+        assertTrue(p.componentRemoved("provider", 104))
+        assertEquals(setOf("long-binding"), p.operationTokens())
+        assertEquals(0, p.views().single { it.app == c }.flows)
+        assertEquals(1, p.views().single { it.app == b }.flows)
+        assertFalse(p.componentRemoved("provider", 100_000))
+        assertTrue(p.unbind("long-binding", 100_001))
+        assertTrue(p.operationTokens().isEmpty())
+    }
+
+    @Test fun removingOneTokenReleasesItsWorkInEveryFlowAndIsIdempotent() {
+        val p = policy()
+        val provider = target(c, EntryKind.PROVIDER)
+        for (caller in listOf(a, b)) {
+            p.beginFlow(caller.packageName, null, provider, 100)!!
+            assertTrue(p.componentStarted("shared-native-token", caller, provider, 101))
+        }
+        assertEquals(2, p.liveFlowIds().size)
+        assertTrue(p.componentRemoved("shared-native-token", 102))
+        assertFalse(p.componentRemoved("shared-native-token", 103))
+        assertTrue(p.liveFlowIds().isEmpty())
+        assertTrue(p.operationTokens().isEmpty())
+    }
+
+    @Test fun widgetRemovalProtectsThroughTheEnqueueGapAndUntilTheBroadcastEnds() {
+        val platform = AppKey(0, "android", 1000, 1, "platform")
+        val p = policy()
+        p.setApps(listOf(a, b, c, platform), 2)
+        opened(p)
+        val ticket = closing(p)
+        p.widgetRemoving(a.packageName, 702)
+        assertFalse(p.valid(ticket))
+        assertTrue(p.stops(900).isEmpty())
+        assertTrue(p.widgetQueued("deleted-record", platform, target(kind = EntryKind.BROADCAST), 901))
+        p.reconcile(world(), 100_000)
+        assertTrue(p.stops(100_000).isEmpty())
+        assertTrue(p.componentRemoved("deleted-record", 100_001))
+        assertTrue(p.stops(100_002).isEmpty())
+        assertEquals(a, p.stops(100_502).single().app)
+    }
+
+    @Test fun policyClockIsSampledWhileHoldingItsMonitor() {
+        lateinit var p: PermissionPolicy
+        var time = 10L
+        p = PermissionPolicy {
+            assertTrue(Thread.holdsLock(p))
+            time++
+        }
+        p.setApps(listOf(a))
+        p.configure(rule)
+        p.pause(false)
+        p.reconcile(world())
+        p.opened(a.packageName, t1, OpenSource.ACTIVITY, at = 100_000)
+        p.reconcile(world(task()), at = 1)
+        assertTrue(p.valid(p.manual(a.packageName)!!))
     }
 }

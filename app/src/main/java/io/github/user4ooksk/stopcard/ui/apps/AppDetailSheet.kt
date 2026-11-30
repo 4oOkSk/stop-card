@@ -42,6 +42,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -56,23 +57,31 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.user4ooksk.stopcard.R
 import io.github.user4ooksk.stopcard.graph
+import io.github.user4ooksk.stopcard.ui.Protection
 import io.github.user4ooksk.stopcard.ui.eventSummary
 import io.github.user4ooksk.stopcard.ui.relativeTime
-import io.github.user4ooksk.stopcard.model.isStop
-import io.github.user4ooksk.stopcard.ui.startOfDay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AppDetailSheet(
     item: AppsViewModel.Item,
-    enforcing: Boolean,
+    protection: Protection,
+    syncMessage: String?,
     viewModel: AppsViewModel,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val packageName = item.app.packageName
     val history by remember(packageName) { viewModel.history(packageName) }.collectAsStateWithLifecycle(emptyList())
-    val versionName = remember(packageName) { context.graph.apps.versionName(packageName) }
+    val todayCount by remember(packageName) { viewModel.stopCount(packageName, daysAgo = 0) }.collectAsStateWithLifecycle(0)
+    val weekCount by remember(packageName) { viewModel.stopCount(packageName, daysAgo = 6) }.collectAsStateWithLifecycle<Int?>(null)
+    val stopping by viewModel.stopping.collectAsStateWithLifecycle()
+    val stopResult by viewModel.stopResult.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var launchError by remember(packageName) { mutableStateOf<String?>(null) }
     var showReasons by rememberSaveable(packageName) { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -92,7 +101,7 @@ fun AppDetailSheet(
                 Column(Modifier.weight(1f)) {
                     Text(item.app.label, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(
-                        listOfNotNull(packageName, versionName).joinToString(" · "),
+                        listOfNotNull(packageName, item.app.versionName).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -116,6 +125,7 @@ fun AppDetailSheet(
             if (item.isProtected) {
                 Notice(Icons.Rounded.Shield, "自动保护")
             } else {
+                Text("本地规则", style = MaterialTheme.typography.labelMedium)
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     SegmentedButton(
                         selected = item.managed,
@@ -138,33 +148,34 @@ fun AppDetailSheet(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                val status = syncMessage ?: when (protection) {
+                    Protection.Active -> null
+                    Protection.Observe -> stringResource(R.string.observe_mode_explanation)
+                    Protection.Paused, is Protection.EmergencyPaused -> "模块已暂停应用规则。"
+                    else -> "等待模块确认应用规则。"
+                }
+                status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             }
 
             Spacer(Modifier.height(24.dp))
             Text(stringResource(R.string.detail_activity), style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(8.dp))
             val now = System.currentTimeMillis()
-            val today = startOfDay(now)
-            val week = viewModel.weekStart()
-            val todayCount = history.count { it.time >= today && it.reason.isStop }
-            val weekCount = history.count { it.time >= week && it.reason.isStop }
-            if (history.isEmpty()) {
-                Text(
-                    stringResource(R.string.detail_never_stopped),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
+            val count = weekCount
+            if (count != null) {
                 if (todayCount > 0) {
                     Text(pluralStringResource(R.plurals.detail_stops_today, todayCount, todayCount), style = MaterialTheme.typography.bodyLarge)
                 }
                 Text(
-                    pluralStringResource(R.plurals.detail_stops_week, weekCount, weekCount),
+                    if (count == 0) stringResource(R.string.detail_never_stopped)
+                    else pluralStringResource(R.plurals.detail_stops_week, count, count),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (history.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                for (event in history.take(5)) {
+                for (event in history) {
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Text(eventSummary(event), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                         Text(
@@ -185,7 +196,7 @@ fun AppDetailSheet(
                 if (!item.isProtected) {
                     FilledTonalButton(
                         onClick = { viewModel.stopNow(packageName) },
-                        enabled = enforcing && item.canStopNow,
+                        enabled = protection.isEnforcing && item.canStopNow && !stopping,
                         contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
                     ) {
                         Icon(Icons.Rounded.Block, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -193,21 +204,26 @@ fun AppDetailSheet(
                         Text(stringResource(R.string.action_stop_now), maxLines = 1)
                     }
                 }
-                val launch = remember(packageName) { context.graph.apps.launchIntent(packageName) }
-                if (launch != null) {
-                    OutlinedButton(
-                        onClick = {
+                OutlinedButton(
+                    onClick = {
+                        launchError = null
+                        scope.launch {
                             try {
-                                context.startActivity(launch)
+                                val launch = withContext(Dispatchers.IO) { context.graph.apps.launchIntent(packageName) }
+                                if (launch == null) launchError = "该应用没有可打开的页面。"
+                                else context.startActivity(launch)
                             } catch (_: ActivityNotFoundException) {
+                                launchError = "无法打开应用，应用可能已卸载。"
+                            } catch (_: SecurityException) {
+                                launchError = "系统拒绝打开该应用。"
                             }
-                        },
-                        contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.action_open), maxLines = 1)
-                    }
+                        }
+                    },
+                    contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.action_open), maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = {
@@ -223,6 +239,11 @@ fun AppDetailSheet(
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.action_app_info), maxLines = 1)
                 }
+            }
+            launchError?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            if (stopping) Text("正在等待停止回执…", style = MaterialTheme.typography.bodyMedium)
+            stopResult?.takeIf { it.packageName == packageName }?.let { result ->
+                Text(result.message, style = MaterialTheme.typography.bodyMedium)
             }
         }
     }

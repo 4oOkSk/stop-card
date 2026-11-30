@@ -1,0 +1,5 @@
+<!-- Deliberately shares a UID with sharedA for device validation of same-UID behavior. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:sharedUserId="io.github.user4ooksk.stopcard.test.shared"
+    tools:ignore="Deprecated" />

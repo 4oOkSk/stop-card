@@ -1,5 +1,9 @@
 package io.github.user4ooksk.stopcard.bridge
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,10 +13,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-/** Executes the production shell command; only Android's ownership change is stubbed. */
+/** Executes the production shell through Linux sh with Android ownership and flock shims. */
 class RootShellTest {
     @get:Rule val folder = TemporaryFolder()
     private val root = RootShell()
@@ -28,6 +33,10 @@ class RootShellTest {
         assumeTrue(flock.startsWith("/") && File(flock).canExecute())
         bin = folder.newFolder("bin")
         File(bin, "chown").apply { writeText("#!/bin/sh\nexit 0\n"); setExecutable(true) }
+        File(bin, "stat").apply {
+            writeText("#!/bin/sh\nmode=\$(/usr/bin/stat -c '%a' \"\$3\") || exit 1\nprintf '0:0:%s\\n' \"\$mode\"\n")
+            setExecutable(true)
+        }
         // Match Toybox's FD-only interface and reproduce loss of higher inherited FDs.
         File(bin, "flock").apply {
             writeText("""
@@ -54,18 +63,18 @@ class RootShellTest {
         old.outputStream.close()
         val failure = finish(old)
         assertTrue(failure.first != 0)
-        assertTrue(failure.second.contains("Bad file descriptor", ignoreCase = true))
 
         val unsupported = shell("flock -n '${File(folder.root, "old.lock").path}' sh -c 'echo wrong'")
         unsupported.outputStream.close()
         val pathFailure = finish(unsupported)
         assertEquals(1, pathFailure.first)
-        assertTrue(pathFailure.second.contains("Unknown option 'c'"))
         assertFalse(pathFailure.second.contains("wrong"))
 
         val text = "{\"configGeneration\":1,\"note\":\"配置\"}\n"
         assertEquals(0, write(text, null).first)
         assertEquals(text, config.readText())
+        assertTrue(File(config.parentFile, ".root/config.lock").isFile)
+        assertPrivateDirectory()
         assertTrue(config.parentFile.listFiles()!!.none { it.name.endsWith(".tmp") })
     }
 
@@ -85,7 +94,7 @@ class RootShellTest {
     fun `an occupied lock prevents writes and is released with its process`() {
         val original = "original"
         assertEquals(0, write(original, null).first)
-        val holder = ProcessBuilder(flock, "-n", File(config.parentFile, "config.lock").path,
+        val holder = ProcessBuilder(flock, "-n", File(config.parentFile, ".root/config.lock").path,
             "sh", "-c", "printf 'locked\\n'; cat >/dev/null").start()
         try {
             assertEquals("locked", holder.inputStream.bufferedReader().readLine())
@@ -107,7 +116,7 @@ class RootShellTest {
         val results = listOf(finish(first).first, finish(second).first)
         assertEquals(1, results.count { it == 0 })
         assertTrue(config.readText() in setOf("first", "second"))
-        assertFalse(config.parentFile.listFiles()!!.any { it.name.endsWith(".tmp") })
+        assertPrivateDirectory()
     }
 
     @Test
@@ -143,16 +152,90 @@ class RootShellTest {
     }
 
     @Test
-    fun `large command output drains cleanly past cap without sigpipe`() {
-        val proc = ProcessBuilder("sh", "-c", "awk 'BEGIN { for (i = 0; i < 10000; i++) printf \"%040d\\n\", i }'").start()
-        val output = StringBuffer()
-        val reader = Thread {
-            proc.inputStream.bufferedReader().use { stream -> root.drainStream(stream, output, 256 * 1024) }
-        }.apply { start() }
-        assertTrue(proc.waitFor(5, TimeUnit.SECONDS))
-        reader.join(1_000)
-        assertEquals(0, proc.exitValue())
-        assertEquals(256 * 1024, output.length)
+    fun `shared legacy lock is ignored and symlink target is refused`() {
+        config.parentFile.mkdir()
+        val external = folder.newFile("untouched").apply { writeText("untouched") }
+        Files.createSymbolicLink(File(config.parentFile, "config.lock").toPath(), external.toPath())
+        Files.createSymbolicLink(config.toPath(), external.toPath())
+        assertEquals(73, write("first", null).first)
+        assertEquals("untouched", external.readText())
+        Files.delete(config.toPath())
+        assertEquals(0, write("first", null).first)
+        assertEquals("untouched", external.readText())
+    }
+
+    @Test
+    fun `symbolic parent and unsuitable root staging directory are refused`() {
+        val external = folder.newFolder("external")
+        Files.createSymbolicLink(config.parentFile.toPath(), external.toPath())
+        assertEquals(73, write("first", null).first)
+        assertTrue(external.listFiles()!!.isEmpty())
+
+        Files.delete(config.parentFile.toPath())
+        config.parentFile.mkdir()
+        val stage = File(config.parentFile, ".root")
+        Files.createSymbolicLink(stage.toPath(), external.toPath())
+        assertEquals(73, write("first", null).first)
+        assertTrue(external.listFiles()!!.isEmpty())
+        Files.delete(stage.toPath())
+        Files.createDirectory(stage.toPath())
+        Files.setPosixFilePermissions(stage.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwx---"))
+        assertEquals(73, write("first", null).first)
+    }
+
+    @Test
+    fun `stdout remains clean and both output streams are bounded`() = runBlocking {
+        val local = RootShell(::shell)
+        val small = local.exec("printf '{}'; printf 'diagnostic' >&2")
+        assertEquals(RootShell.Result(0, "{}", "diagnostic"), small)
+        val large = local.exec("head -c 600000 /dev/zero; head -c 40000 /dev/zero >&2")
+        assertEquals(0, large.code)
+        assertTrue(large.truncated)
+        assertFalse(large.ok)
+        assertEquals(512 * 1024, large.output.length)
+        assertEquals(32 * 1024, large.error.length)
+    }
+
+    @Test
+    fun `read distinguishes missing failure timeout and complete 512 KiB`() = runBlocking {
+        val local = RootShell(::shell)
+        val log = File(folder.root, "events.jsonl")
+        assertEquals(RootShell.FileRead.Missing, local.readFile(log.path))
+        assertTrue(local.readFile(folder.root.path) is RootShell.FileRead.Failed)
+        val text = "汉".repeat((512 * 1024 - 2) / 3) + "\n\n"
+        assertEquals(512 * 1024, text.toByteArray().size)
+        log.writeText(text)
+        assertEquals(RootShell.FileRead.Content(text), local.readFull(log.path))
+        log.appendText("x")
+        assertTrue((local.readFull(log.path) as RootShell.FileRead.Failed).result.truncated)
+
+        lateinit var process: Process
+        val hung = RootShell { shell("exec sleep 30").also { process = it } }
+        assertTrue(hung.readFile(log.path, timeoutMs = 50) is RootShell.FileRead.TimedOut)
+        assertFalse(process.isAlive)
+    }
+
+    @Test
+    fun `cancelling a root request reaps its process`() = runBlocking {
+        val started = CompletableDeferred<Process>()
+        val hung = RootShell { shell("exec sleep 30").also { started.complete(it) } }
+        val request = async { hung.exec("ignored") }
+        val process = started.await()
+        request.cancelAndJoin()
+        assertFalse(process.isAlive)
+    }
+
+    @Test
+    fun `UTF-8 limits reject input before starting a shell`() = runBlocking {
+        val noShell = RootShell { error("Must not start a shell") }
+        assertFalse(noShell.writeConfiguration("汉".repeat(100_000), null).ok)
+        assertFalse(noShell.writeCommand(1, "汉".repeat(25_000)).ok)
+    }
+
+    private fun assertPrivateDirectory() {
+        val stage = File(config.parentFile, ".root")
+        assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(stage.toPath())))
+        assertTrue(stage.listFiles()!!.none { it.name.endsWith(".tmp") })
     }
 
     private fun write(text: String, expected: String?) = finish(startWrite(text, expected))
@@ -161,12 +244,12 @@ class RootShellTest {
         val digest = expected?.let { MessageDigest.getInstance("SHA-256")
             .digest(it.toByteArray(Charsets.UTF_8)).joinToString("") { byte -> "%02x".format(byte) } } ?: "absent"
         return shell(root.atomicWriteCommand(config.path, digest)).also { process ->
-            process.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            runCatching { process.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) } }
         }
     }
 
     private fun shell(command: String): Process = ProcessBuilder("sh", "-c", command)
-        .redirectErrorStream(true).apply { environment()["PATH"] = "${bin.path}:${System.getenv("PATH")}" }.start()
+        .apply { environment()["PATH"] = "${bin.path}:${System.getenv("PATH")}" }.start()
 
     private fun finish(process: Process): Pair<Int, String> {
         if (!process.waitFor(10, TimeUnit.SECONDS)) {

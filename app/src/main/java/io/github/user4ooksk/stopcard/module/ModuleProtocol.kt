@@ -14,6 +14,8 @@ import org.json.JSONObject
  */
 object ModuleProtocol {
     const val VERSION = 2
+    const val MAX_CONFIG_BYTES = 256 * 1024
+    const val MAX_COMMAND_BYTES = 64 * 1024
     const val DIR = "/data/system/stop_card"
     const val CONFIG = "$DIR/config.json"
     const val STATE = "$DIR/state.json"
@@ -33,10 +35,11 @@ object ModuleProtocol {
         return desired.copy(configGeneration = latest + 1)
     }
 
-    fun stateIssue(state: ModuleState, boot: String?, elapsed: Long, version: Int): String? = when {
+    fun stateIssue(state: ModuleState, boot: String?, elapsed: Long, version: Int, expectedPid: Int? = null): String? = when {
         boot.isNullOrBlank() || state.bootId != boot -> "different_boot"
         state.heartbeatElapsed <= 0 || elapsed - state.heartbeatElapsed !in 0..15_000 -> "stale_heartbeat"
-        state.versionCode != version || state.uid != 1000 || state.pid <= 0 -> "different_agent"
+        state.versionCode != version || state.uid != 1000 || state.pid <= 0 ||
+            (expectedPid != null && expectedPid > 0 && state.pid != expectedPid) -> "different_agent"
         else -> null
     }
 
@@ -66,6 +69,7 @@ object ModuleProtocol {
 
         companion object {
             fun fromJson(text: String): Config? = runCatching {
+                if (text.toByteArray(Charsets.UTF_8).size > MAX_CONFIG_BYTES) return null
                 val o = JSONObject(text)
                 if (o.get("protocol") !is Int || o.getInt("protocol") != VERSION) return null
                 if (o.get("enabled") !is Boolean) return null
@@ -144,6 +148,10 @@ object ModuleProtocol {
         val extraKeepAlive: Boolean = false,
         val emergencyDisabled: Boolean = false,
         val diagnosticDetails: Map<String, String> = emptyMap(),
+        val appsComplete: Boolean = true,
+        val essentialComplete: Boolean = true,
+        val runningSampleOk: Boolean = true,
+        val stateTruncated: Boolean = false,
     ) {
         /** Keep one atomic status document below the bounded root reader's output limit. */
         fun toTransportJson(maxBytes: Int = 192 * 1024): String {
@@ -152,6 +160,7 @@ object ModuleProtocol {
             if (full.toByteArray(Charsets.UTF_8).size <= maxBytes) return full
             val totals = "apps=${apps.size}; cards=${cards.size}; flows=${flows.size}; roles=${essentialReasons.size}"
             var compact = copy(
+                stateTruncated = true,
                 lastError = lastError?.take(256),
                 hooks = hooks.entries.take(64).associate { it.key to it.value.take(128) },
                 diagnosticDetails = diagnosticDetails.entries.take(8).associate { it.key to it.value.take(256) } +
@@ -168,6 +177,8 @@ object ModuleProtocol {
                     }
                 }
                 compact = compact.copy(
+                    appsComplete = compact.appsComplete && compact.apps.isEmpty(),
+                    essentialComplete = compact.essentialComplete && compact.essentialReasons.isEmpty(),
                     apps = compact.apps.take(compact.apps.size / 2),
                     cards = compact.cards.take(compact.cards.size / 2),
                     flows = compact.flows.take(compact.flows.size / 2),
@@ -222,14 +233,26 @@ object ModuleProtocol {
             put("extraKeepAlive", extraKeepAlive)
             put("emergencyDisabled", emergencyDisabled)
             put("diagnosticDetails", JSONObject(diagnosticDetails))
+            put("appsComplete", appsComplete)
+            put("essentialComplete", essentialComplete)
+            put("runningSampleOk", runningSampleOk)
+            put("stateTruncated", stateTruncated)
         }.toString()
 
         companion object {
             fun fromJson(text: String): ModuleState? = runCatching {
                 val o = JSONObject(text)
-                if (o.optInt("protocol", -1) != VERSION) return null
-                val cards = o.optJSONArray("cards").toCards()
-                val apps = o.optJSONArray("apps").toRunningApps()
+                if (o.get("protocol") != VERSION) return null
+                for (key in listOf("versionCode", "pid", "uid", "sdk", "stops")) require(o.get(key) is Int)
+                for (key in listOf("heartbeat", "heartbeatElapsed", "configGeneration", "appliedGeneration"))
+                    require(o.get(key).let { it is Int || it is Long })
+                for (key in listOf("configLoaded", "observeOnly", "paused", "ready")) require(o.get(key) is Boolean)
+                for (key in listOf("bootId", "taskSource")) require(o.get(key) is String)
+                val capabilities = o.getJSONObject("capabilities")
+                for (key in listOf("cards", "notifications", "wakeups")) require(capabilities.get(key) is String)
+                val cards = o.getJSONArray("cards").toCards()
+                val appRows = o.getJSONArray("apps")
+                val apps = appRows.toRunningApps()
                 ModuleState(
                     protocol = o.optInt("protocol", VERSION),
                     versionCode = o.optInt("versionCode", 0),
@@ -261,6 +284,10 @@ object ModuleProtocol {
                     extraKeepAlive = o.optBoolean("extraKeepAlive", false),
                     emergencyDisabled = o.optBoolean("emergencyDisabled", false),
                     diagnosticDetails = o.optJSONObject("diagnosticDetails").stringMap(),
+                    appsComplete = o.optionalBoolean("appsComplete", true) && apps.size == appRows.length(),
+                    essentialComplete = o.optionalBoolean("essentialComplete", true),
+                    runningSampleOk = o.optionalBoolean("runningSampleOk", true),
+                    stateTruncated = o.optionalBoolean("stateTruncated", false),
                 )
             }.getOrNull()
         }
@@ -304,6 +331,8 @@ object ModuleProtocol {
         val stopAll: Boolean = false,
         val clearLog: Boolean = false,
         val identities: Set<AppKey> = emptySet(),
+        val bootId: String = "",
+        val expiresElapsed: Long = 0,
     ) {
         fun toJson(): String = JSONObject().apply {
             put("protocol", VERSION)
@@ -314,10 +343,21 @@ object ModuleProtocol {
             put("stopAll", stopAll)
             put("clearLog", clearLog)
             put("identities", JSONArray().apply { identities.forEach { put(it.toJson()) } })
+            if (bootId.isNotEmpty() || expiresElapsed != 0L) {
+                put("bootId", bootId)
+                put("expiresElapsed", expiresElapsed)
+            }
         }.toString()
+
+        fun isCurrent(boot: String, elapsed: Long, wall: Long): Boolean =
+            if (bootId.isNotEmpty() || expiresElapsed != 0L) {
+                bootId.isNotBlank() && bootId == boot && elapsed >= 0 && expiresElapsed > 0 &&
+                    expiresElapsed >= elapsed && expiresElapsed - elapsed <= 60_000
+            } else expiresAt >= wall && expiresAt - wall in 0..60_000
 
         companion object {
             fun fromJson(text: String): Command? = runCatching {
+                if (text.toByteArray(Charsets.UTF_8).size > MAX_COMMAND_BYTES) return null
                 val o = JSONObject(text)
                 if (o.get("protocol") !is Int || o.getInt("protocol") != VERSION) return null
                 if (o.get("id") !is Int && o.get("id") !is Long) return null
@@ -326,6 +366,9 @@ object ModuleProtocol {
                 if ((generation !is Int && generation !is Long) || o.getLong("configGeneration") <= 0) return null
                 val expiry = o.get("expiresAt")
                 if ((expiry !is Int && expiry !is Long) || o.getLong("expiresAt") <= 0) return null
+                val timed = o.has("bootId") || o.has("expiresElapsed")
+                if (timed && (o.get("bootId") !is String || o.getString("bootId").isBlank() ||
+                    o.get("expiresElapsed").let { it !is Int && it !is Long } || o.getLong("expiresElapsed") <= 0)) return null
                 if (o.get("stopAll") !is Boolean) return null
                 if (o.get("stop") !is JSONArray) return null
                 val stop = o.getJSONArray("stop").strictStringList() ?: return null
@@ -346,12 +389,17 @@ object ModuleProtocol {
                     stopAll = o.getBoolean("stopAll"),
                     clearLog = o.getBoolean("clearLog"),
                     identities = identities,
+                    bootId = if (timed) o.getString("bootId") else "",
+                    expiresElapsed = if (timed) o.getLong("expiresElapsed") else 0,
                 )
             }.getOrNull()
         }
     }
 
     private val PACKAGE_NAME = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*")
+
+    private fun JSONObject.optionalBoolean(key: String, default: Boolean): Boolean =
+        if (has(key)) get(key) as Boolean else default
 
     fun AppKey.toJson(): JSONObject = JSONObject().apply {
         put("userId", userId); put("packageName", packageName); put("uid", uid)

@@ -46,6 +46,8 @@ data class PackageCount(
     val lastTime: Long,
 )
 
+private const val STOP_REASONS = "reason IN ('card_removed','last_visible','manual','flow_finished','unlicensed_running','closed_app_restarted')"
+
 @Dao
 interface RuleDao {
     @Query("SELECT * FROM rules")
@@ -89,10 +91,13 @@ interface EventDao {
 
     @Query(
         "SELECT packageName, COUNT(*) AS count, MAX(time) AS lastTime FROM events " +
-            "WHERE time >= :since AND reason IN ('card_removed','last_visible','manual','flow_finished','unlicensed_running','closed_app_restarted') " +
+            "WHERE time >= :since AND " + STOP_REASONS + " " +
             "GROUP BY packageName"
     )
     fun observeCounts(since: Long): Flow<List<PackageCount>>
+
+    @Query("SELECT COUNT(*) FROM events WHERE packageName = :packageName AND time >= :since AND " + STOP_REASONS)
+    fun observeStopCountForPackage(packageName: String, since: Long): Flow<Int>
 
     @Query("SELECT * FROM events WHERE packageName = :packageName ORDER BY time DESC LIMIT :limit")
     fun observeForPackage(packageName: String, limit: Int): Flow<List<EventEntity>>
@@ -117,15 +122,17 @@ abstract class StopDatabase : RoomDatabase() {
     abstract fun events(): EventDao
 
     companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE rules ADD COLUMN userId INTEGER")
+                db.execSQL("ALTER TABLE rules ADD COLUMN uid INTEGER")
+                db.execSQL("ALTER TABLE rules ADD COLUMN installedAt INTEGER")
+                db.execSQL("ALTER TABLE rules ADD COLUMN signer TEXT")
+            }
+        }
+
         fun create(context: Context): StopDatabase =
             Room.databaseBuilder(context, StopDatabase::class.java, "stopcard.db")
-                .addMigrations(object : Migration(1, 2) {
-                    override fun migrate(db: SupportSQLiteDatabase) {
-                        db.execSQL("ALTER TABLE rules ADD COLUMN userId INTEGER")
-                        db.execSQL("ALTER TABLE rules ADD COLUMN uid INTEGER")
-                        db.execSQL("ALTER TABLE rules ADD COLUMN installedAt INTEGER")
-                        db.execSQL("ALTER TABLE rules ADD COLUMN signer TEXT")
-                    }
-                }).build()
+                .addMigrations(MIGRATION_1_2).build()
     }
 }

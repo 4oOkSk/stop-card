@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -18,6 +19,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.user4ooksk.stopcard.graph
 
 /** The launcher icon of [packageName], loaded off the main thread. */
@@ -31,10 +33,13 @@ fun AppIcon(packageName: String, modifier: Modifier = Modifier, size: Dp = 40.dp
         return
     }
     val icons = LocalContext.current.graph.icons
+    val version by icons.version.collectAsStateWithLifecycle()
     val px = with(LocalDensity.current) { size.roundToPx() }
-    val bitmap by produceState(icons.cached(packageName, px), packageName, px) {
-        value = icons.load(packageName, px)
+    key(packageName, px) {
+        val bitmap by produceState(icons.cached(packageName, px), version) {
+            value = icons.load(packageName, px)
+        }
+        val image = remember(bitmap) { bitmap?.asImageBitmap() }
+        if (image == null) placeholder() else Image(image, contentDescription = null, modifier = modifier.size(size))
     }
-    val image = remember(bitmap) { bitmap?.asImageBitmap() }
-    if (image == null) placeholder() else Image(image, contentDescription = null, modifier = modifier.size(size))
 }

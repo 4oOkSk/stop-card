@@ -3,31 +3,47 @@ package io.github.user4ooksk.stopcard.module
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 
 /** Files are private to root/system. Control reads run on the worker; hooks never access storage. */
-class ModuleStore(private val fault: (String) -> Unit) {
-    private val sequence = AtomicLong(System.currentTimeMillis())
-    private val io = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(256),
-        { action -> Thread(action, "stop-card-storage").apply { isDaemon = true } },
-        ThreadPoolExecutor.AbortPolicy())
+class ModuleStore internal constructor(
+    private val fault: (String) -> Unit,
+    private val directory: File,
+    private val statusIo: Executor,
+    private val eventIo: Executor,
+    private val wall: () -> Long,
+    private val writeStatus: ((File, String) -> Unit)? = null,
+    private val appendEvent: ((File, String) -> Unit)? = null,
+) {
+    constructor(fault: (String) -> Unit) : this(fault, File(ModuleProtocol.DIR),
+        storageExecutor("status"), storageExecutor("events"), System::currentTimeMillis)
+
+    private val eventsFile = File(directory, "events.jsonl")
+    private var sequence: Long? = null // Owned by eventIo.
     private var lastPrune = -60_000L
     private val latest = ConcurrentHashMap<String, String>()
     private val scheduled = ConcurrentHashMap.newKeySet<String>()
+    private val activeTemps = ConcurrentHashMap.newKeySet<String>()
 
-    fun control(path: String, maxBytes: Int = 256 * 1024): String? {
+    fun control(path: String, maxBytes: Int = ModuleProtocol.MAX_CONFIG_BYTES): String? {
         val file = File(path)
         if (!file.exists()) return null
         validateParent(file.parentFile ?: error("No parent"))
         val stat = Os.lstat(path)
         require(OsConstants.S_ISREG(stat.st_mode) && stat.st_uid == 0 && stat.st_gid == 1000 && stat.st_mode and 23 == 0) { "Unsafe control file metadata" }
         require(stat.st_size in 1..maxBytes.toLong()) { "Control file size" }
-        // Root writes complete documents by atomic rename; the checked file is immutable.
-        return file.readText()
+        // Bound the actual read as a root writer may replace the path after lstat.
+        return file.inputStream().use { input ->
+            val bytes = input.readNBytes(maxBytes + 1)
+            require(bytes.size in 1..maxBytes) { "Control file size" }
+            bytes.toString(Charsets.UTF_8)
+        }
     }
 
     fun paused(): Boolean = File(ModuleProtocol.PAUSE).exists() || File(ModuleProtocol.EMERGENCY_DISABLED).exists()
@@ -50,25 +66,34 @@ class ModuleStore(private val fault: (String) -> Unit) {
             var count = 0
             while (iterator.hasNext() && count++ < 16) {
                 val file = iterator.next().toFile()
-                val text = runCatching { control(file.path, 64 * 1024) }.getOrNull()
+                val text = runCatching { control(file.path, ModuleProtocol.MAX_COMMAND_BYTES) }.getOrNull()
                 if (text == null) file.delete() else result += file to text
             }
         }
         return result
     }
 
-    fun state(json: String) = replace(ModuleProtocol.STATE, json)
-    fun ready(json: String) = replace("${ModuleProtocol.DIR}/ready.json", json)
+    fun state(json: String) = replace("state.json", json)
+    fun ready(json: String) = replace("ready.json", json)
 
     private fun replace(path: String, text: String) {
         latest[path] = text
+        scheduleStatus(path)
+    }
+
+    private fun scheduleStatus(path: String) {
         if (!scheduled.add(path)) return
-        submit(rejected = { scheduled.remove(path) }) {
+        submit(statusIo, rejected = { scheduled.remove(path) }) {
             // Heartbeat/status files are scoped to the current bootId; atomic rename suffices without fsync.
-            try { latest.remove(path)?.let { atomic(File(path), it, sync = false) } }
+            try {
+                latest.remove(path)?.let { text ->
+                    val file = File(directory, path)
+                    if (writeStatus != null) writeStatus.invoke(file, text) else atomic(file, text, sync = false)
+                }
+            }
             finally {
                 scheduled.remove(path)
-                latest[path]?.let { replace(path, it) }
+                if (latest.containsKey(path)) scheduleStatus(path)
             }
         }
     }
@@ -76,28 +101,50 @@ class ModuleStore(private val fault: (String) -> Unit) {
     fun maintenance(elapsed: Long) {
         if (elapsed - lastPrune < 60_000) return
         lastPrune = elapsed
-        submit {
-            cleanTempFiles(File(ModuleProtocol.DIR))
-            cleanTempFiles(File(ModuleProtocol.COMMAND_DIR))
-            prune(File(ModuleProtocol.EVENTS))
+        submit(eventIo) {
+            initializeEventSequence()
+            cleanTempFiles(directory, active = activeTemps::contains)
+            cleanTempFiles(File(directory, "commands"), active = activeTemps::contains)
+            prune(eventsFile)
         }
     }
 
     fun event(pkg: String, reason: String, detail: String = "") {
-        val id = sequence.updateAndGet { maxOf(it + 1, System.currentTimeMillis()) }
-        val event = ModuleProtocol.Event(id, System.currentTimeMillis(), pkg, reason, detail.take(512))
-        submit {
-            val file = File(ModuleProtocol.EVENTS)
-            file.parentFile?.mkdirs()
-            file.appendText(event.toJson().toString() + "\n")
-            Os.chmod(file.path, 384) // 0600; the controller reads through root.
-            if (file.length() > 512 * 1024) prune(file)
+        val time = wall()
+        val boundedDetail = detail.take(512)
+        submit(eventIo) {
+            val id = maxOf(Math.addExact(initializeEventSequence(), 1), wall())
+            sequence = id
+            // A process can die part-way through append. Keep the next complete event on its own line.
+            val separator = if (eventsFile.isFile) RandomAccessFile(eventsFile, "r").use { file ->
+                if (file.length() == 0L) "" else {
+                    file.seek(file.length() - 1)
+                    if (file.read() == '\n'.code) "" else "\n"
+                }
+            } else ""
+            val text = separator + ModuleProtocol.Event(id, time, pkg, reason, boundedDetail).toJson().toString() + "\n"
+            if (appendEvent != null) appendEvent.invoke(eventsFile, text)
+            else {
+                eventsFile.parentFile?.mkdirs()
+                eventsFile.appendText(text)
+                Os.chmod(eventsFile.path, 384) // 0600; the controller reads through root.
+            }
+            if (eventsFile.length() > 512 * 1024) prune(eventsFile)
         }
+    }
+
+    private fun initializeEventSequence(): Long = sequence ?: run {
+        // Older agents could write out of order. Inspect all retained lines, including a torn tail.
+        val previous = if (eventsFile.isFile) eventsFile.useLines { lines ->
+            lines.mapNotNull { line -> runCatching { ModuleProtocol.Event.fromJson(org.json.JSONObject(line)).id }.getOrNull() }
+                .maxOrNull() ?: 0L
+        } else 0L
+        maxOf(previous, wall()).also { sequence = it }
     }
 
     private fun prune(file: File) {
         if (!file.exists()) return
-        val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7)
+        val cutoff = wall() - TimeUnit.DAYS.toMillis(7)
         val retained = ArrayDeque<String>()
         var bytes = 0
         file.useLines { lines -> lines.forEach { line ->
@@ -113,9 +160,15 @@ class ModuleStore(private val fault: (String) -> Unit) {
         atomic(file, retained.joinToString("\n", postfix = if (retained.isEmpty()) "" else "\n"))
     }
 
-    fun clearEvents(done: (Boolean) -> Unit) = submit(rejected = { done(false) }) {
-        try { atomic(File(ModuleProtocol.EVENTS), ""); done(true) }
-        catch (e: Exception) { done(false); throw e }
+    fun clearEvents(done: (Boolean) -> Unit) = submit(eventIo, rejected = { done(false) }) {
+        try {
+            initializeEventSequence()
+            atomic(eventsFile, "")
+        } catch (e: Throwable) {
+            done(false)
+            throw e
+        }
+        done(true)
     }
 
     private fun validateParent(dir: File) {
@@ -130,33 +183,43 @@ class ModuleStore(private val fault: (String) -> Unit) {
             parent.mkdirs()
             runCatching { Os.chmod(parent.path, 448) }
         }
-        // Single-worker storage executor owns one deterministic staging file per target.
-        val tmp = File(parent, ".${file.name}.tmp")
-        tmp.delete()
-        val descriptor = Os.open(tmp.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW, 384)
+        // Each target belongs to one executor. Temp cleanup skips concurrent status writes.
+        val tmp = File(parent, ".${file.name}.${UUID.randomUUID()}.tmp")
+        activeTemps.add(tmp.path)
         try {
-            java.io.FileOutputStream(descriptor).use { output ->
-                output.write(text.toByteArray(Charsets.UTF_8))
-                if (sync) output.fd.sync()
+            val descriptor = Os.open(tmp.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW, 384)
+            try {
+                java.io.FileOutputStream(descriptor).use { output ->
+                    output.write(text.toByteArray(Charsets.UTF_8))
+                    if (sync) output.fd.sync()
+                }
+                Os.rename(tmp.path, file.path)
+            } finally {
+                // Android streams do not own a descriptor supplied by the caller.
+                Os.close(descriptor)
             }
-            Os.rename(tmp.path, file.path)
         } finally {
-            // Android streams do not own a descriptor supplied by the caller.
-            try { Os.close(descriptor) } finally { tmp.delete() }
+            try { tmp.delete() } finally { activeTemps.remove(tmp.path) }
         }
     }
 
-    private fun submit(rejected: () -> Unit = {}, action: () -> Unit) {
+    private fun submit(io: Executor, rejected: () -> Unit = {}, action: () -> Unit) {
         try {
             io.execute { guardModule({ fault("storage:${it.javaClass.simpleName}") }, action) }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            fault("storage:queue_full")
             rejected()
+            fault("storage:queue_full")
         }
     }
 
     companion object {
-        internal fun cleanTempFiles(dir: File, cutoffMs: Long = System.currentTimeMillis() - 60_000) {
+        private fun storageExecutor(name: String): Executor =
+            ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(256),
+                { action -> Thread(action, "stop-card-$name").apply { isDaemon = true } },
+                ThreadPoolExecutor.AbortPolicy())
+
+        internal fun cleanTempFiles(dir: File, cutoffMs: Long = System.currentTimeMillis() - 60_000,
+            active: (String) -> Boolean = { false }) {
             if (!dir.isDirectory) return
             java.nio.file.Files.newDirectoryStream(dir.toPath(), "*.tmp").use { stream ->
                 var scanned = 0
@@ -167,7 +230,7 @@ class ModuleStore(private val fault: (String) -> Unit) {
                             entry, java.nio.file.attribute.BasicFileAttributes::class.java,
                             java.nio.file.LinkOption.NOFOLLOW_LINKS,
                         )
-                        if (attrs.isRegularFile && attrs.lastModifiedTime().toMillis() < cutoffMs) {
+                        if (attrs.isRegularFile && attrs.lastModifiedTime().toMillis() < cutoffMs && !active(entry.toString())) {
                             java.nio.file.Files.deleteIfExists(entry)
                         }
                     }

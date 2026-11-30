@@ -11,4 +11,9 @@ class StopApp : Application() {
         graph = AppGraph(this)
         graph.start()
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::graph.isInitialized) graph.icons.trimMemory(level)
+    }
 }

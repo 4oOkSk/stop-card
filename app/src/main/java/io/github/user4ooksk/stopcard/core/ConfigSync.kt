@@ -1,22 +1,25 @@
 package io.github.user4ooksk.stopcard.core
 
+import android.util.Log
 import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.data.InstalledApps
 import io.github.user4ooksk.stopcard.data.RulesRepository
 import io.github.user4ooksk.stopcard.data.SettingsRepository
+import io.github.user4ooksk.stopcard.model.AppSettings
+import io.github.user4ooksk.stopcard.model.ControlResult
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
+import io.github.user4ooksk.stopcard.policy.AppKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Pushes one immutable configuration to the module whenever the user-visible rule changes.
- * System roles belong to the module. The UI only sends settings and identity-bound exceptions.
- */
+/** Serializes the local configuration snapshot, disk writes, and activation. */
 class ConfigSync(
     private val scope: CoroutineScope,
     private val settings: SettingsRepository,
@@ -26,80 +29,168 @@ class ConfigSync(
     private val selfPackage: String,
 ) {
     private val writeMutex = Mutex()
-
-    /** The latest document the UI wants the module to load, including a failed write. */
-    private var desired: ModuleProtocol.Config? = null
+    private var written: ModuleProtocol.Config? = null
 
     fun start() {
         scope.launch {
-            combine(
-                settings.settings,
-                rules.rules,
-                apps.apps.filterNotNull(),
-            ) { s, r, installed -> Triple(s, r, installed) }
-                .collect { (s, r, installed) ->
-                    writeMutex.withLock {
-                        // A reload can finish while this flow emission waits for the writer.
-                        if (!s.onboarded || settings.current() != s || rules.all() != r) return@withLock
-                        val validRules = r.values.filter { it.exempt && installed[it.packageName]?.identity == it.identity }
-                        val base = ModuleProtocol.Config(
-                            enabled = s.protectionEnabled,
-                            observeOnly = s.observeOnly,
-                            reviewMs = s.reviewMs,
-                            recentVisibleMs = s.recentVisibleSeconds * 1_000L,
-                            extraKeepAlive = s.extraKeepAlive,
-                            userId = apps.userId,
-                            configGeneration = 0,
-                            selfPackage = selfPackage,
-                            exceptionIdentities = validRules.mapNotNullTo(HashSet()) { it.identity },
-                        )
-                        if (desired?.copy(configGeneration = 0) == base) return@withLock
-                        // The pause flag is independent. ConfigSync must never remove it; only the
-                        // explicit resume action in AppGraph.setProtectionEnabled can do that.
-                        desired = base
-                        applyDesired()
-                    }
+            combine(settings.settings, rules.rules, apps.apps, module.rootAvailable) { _, _, _, root -> root }
+                .retryWhen { cause, _ ->
+                    if (cause is CancellationException) throw cause
+                    reportFailure(cause)
+                    delay(2_000)
+                    true
                 }
+                .collect { root -> if (root) runBackgroundSync() }
         }
-        // Retry failed or unacknowledged writes while active; never spawn background root shells.
         scope.launch {
             while (true) {
                 delay(10_000)
-                if (!module.isActive()) continue
-                writeMutex.withLock {
-                    val target = desired ?: return@withLock
-                    val sync = module.synchronization.value
-                    val connected = (module.state.value as? ModuleClient.State.Connected)?.module
-                    val needsWrite = target.configGeneration == 0L || sync.error != null ||
-                        (connected != null && (!connected.configLoaded || connected.configGeneration < target.configGeneration))
-                    if (needsWrite) applyDesired()
-                }
+                runBackgroundSync()
             }
         }
     }
 
-    private suspend fun applyDesired() {
-        val current = desired ?: return
-        module.apply(current)?.let { desired = it }
+    private suspend fun runBackgroundSync() {
+        if (!module.isActive() || !module.rootAvailable.value) return
+        try {
+            writeMutex.withLock {
+                if (module.isActive() && module.rootAvailable.value && !module.synchronization.value.reloadRequired) {
+                    applyLatest(force = false)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportFailure(e)
+        }
+    }
+
+    private fun reportFailure(cause: Throwable) {
+        Log.w("StopCard/ConfigSync", "Configuration synchronization failed", cause)
+        module.reportSynchronizationError(cause.message ?: "配置同步失败")
+    }
+
+    private suspend fun applyLatest(force: Boolean): ModuleProtocol.Config? {
+        val local = settings.current()
+        if (!local.onboarded) return null
+        val installed = apps.apps.value ?: apps.refresh()
+        val exemptions = rules.all().values.filter { it.exempt && installed[it.packageName]?.identity == it.identity }
+        val config = ModuleProtocol.Config(
+            enabled = local.protectionEnabled,
+            observeOnly = local.observeOnly,
+            reviewMs = local.reviewMs,
+            recentVisibleMs = local.recentVisibleSeconds * 1_000L,
+            extraKeepAlive = local.extraKeepAlive,
+            userId = apps.userId,
+            selfPackage = selfPackage,
+            exceptionIdentities = exemptions.mapNotNullTo(HashSet()) { it.identity },
+        )
+        val previous = written
+        if (!force && previous != null && previous.copy(configGeneration = 0) == config && module.synchronization.value.error == null) {
+            val connected = (module.state.value as? ModuleClient.State.Connected)?.module
+            if (connected == null || (connected.configLoaded && connected.configGeneration == previous.configGeneration)) return previous
+        }
+        return module.apply(config)?.also { written = it }
+    }
+
+    internal suspend fun setProtection(enabled: Boolean, edit: (AppSettings) -> AppSettings): ControlResult = writeMutex.withLock {
+        if (!module.setPaused(true)) return@withLock ControlResult.Failed("无法写入暂停标记，请检查 Root 授权")
+        if (enabled) {
+            module.refresh()
+            if ((module.state.value as? ModuleClient.State.Connected)?.module?.emergencyDisabled == true) {
+                return@withLock ControlResult.Failed("当前处于锁定暂停状态，请先解除紧急锁定")
+            }
+            if (module.synchronization.value.reloadRequired) {
+                return@withLock ControlResult.Failed(module.synchronization.value.error ?: "请重新载入系统配置")
+            }
+        }
+        settings.update(edit)
+        if (!enabled) {
+            module.refresh()
+            return@withLock ControlResult.Applied(enabled = false)
+        }
+        val target = applyLatest(force = true)
+            ?: return@withLock ControlResult.Failed(module.synchronization.value.error ?: "无法同步系统配置，保持暂停")
+        confirmAndResume(
+            target,
+            sample = {
+                module.refresh()
+                (module.state.value as? ModuleClient.State.Connected)?.module
+            },
+            resume = { agent -> module.setPaused(false, ModuleClient.ResumeConfirmation(target, agent)) },
+        ).also { if (it is ControlResult.Applied) module.refresh() }
     }
 
     suspend fun reload() {
         writeMutex.withLock {
-            val config = module.loadConfiguration() ?: error("系统配置不存在")
-            desired = config
-            rules.restoreExceptions(config.exceptionIdentities)
-            settings.update {
-                it.copy(
-                    onboarded = true,
-                    protectionEnabled = config.enabled,
-                    observeOnly = config.observeOnly,
-                    reviewMs = config.reviewMs,
-                    recentVisibleSeconds = (config.recentVisibleMs / 1000).toInt(),
-                    extraKeepAlive = config.extraKeepAlive,
-                )
-            }
-            module.expectConfiguration(config.configGeneration)
+            written = reloadConfiguration(
+                load = module::loadConfiguration,
+                requireReload = module::requireConfigurationReload,
+                restoreRules = rules::restoreExceptions,
+                storeSettings = { config ->
+                    settings.update {
+                        it.copy(
+                            onboarded = true,
+                            protectionEnabled = config.enabled,
+                            observeOnly = config.observeOnly,
+                            reviewMs = config.reviewMs,
+                            recentVisibleSeconds = (config.recentVisibleMs / 1000).toInt(),
+                            extraKeepAlive = config.extraKeepAlive,
+                        )
+                    }
+                },
+                commitGeneration = module::commitLoadedGeneration,
+            )
             module.refresh()
         }
     }
+}
+
+internal suspend fun reloadConfiguration(
+    load: suspend () -> ModuleProtocol.Config?,
+    requireReload: suspend (String) -> Unit,
+    restoreRules: suspend (Set<AppKey>) -> Unit,
+    storeSettings: suspend (ModuleProtocol.Config) -> Unit,
+    commitGeneration: suspend (Long) -> Unit,
+): ModuleProtocol.Config {
+    try {
+        val config = load() ?: error("系统配置不存在")
+        requireReload("系统配置等待完整载入")
+        restoreRules(config.exceptionIdentities)
+        storeSettings(config)
+        commitGeneration(config.configGeneration)
+        return config
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        try {
+            requireReload(e.message ?: "系统配置读取失败，请重新载入")
+        } catch (flagError: CancellationException) {
+            throw flagError
+        } catch (flagError: Exception) {
+            e.addSuppressed(flagError)
+        }
+        throw e
+    }
+}
+
+internal suspend fun confirmAndResume(
+    target: ModuleProtocol.Config,
+    timeoutMs: Long = 5_000,
+    sample: suspend () -> ModuleProtocol.ModuleState?,
+    resume: suspend (ModuleProtocol.ModuleState) -> Boolean,
+): ControlResult {
+    val confirmed = withTimeoutOrNull(timeoutMs) {
+        var agent = sample()
+        while (agent == null || !agent.paused || !agent.configLoaded || agent.configGeneration != target.configGeneration ||
+            agent.observeOnly != target.observeOnly) {
+            if (agent?.emergencyDisabled == true) break
+            delay(250)
+            agent = sample()
+        }
+        agent
+    } ?: return ControlResult.PendingConfirmation(target.configGeneration, "模块尚未确认配置，保持暂停")
+    if (confirmed.emergencyDisabled) return ControlResult.Failed("模块已进入紧急锁定")
+    if (!resume(confirmed)) return ControlResult.Failed("配置、模块进程或紧急锁定状态已变化，未完成恢复")
+    return ControlResult.Applied(enabled = true)
 }

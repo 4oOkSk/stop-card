@@ -10,6 +10,13 @@
         <item quantity="other">管理 %d 个应用</item>
     </plurals>
     <string name="action_retry">重试</string>
+    <string name="observe_mode_explanation">仅记录，不拦截或停止应用。</string>
+    <string name="settings_load_error">无法读取设置</string>
+    <string name="home_partial_state">卡片与运行统计仅包含当前已读取的数据。</string>
+    <string name="home_running_unknown">当前无法确认运行应用</string>
+    <string name="diagnostics_share_summary">分享脱敏摘要</string>
+    <string name="diagnostics_share_full">分享完整诊断</string>
+    <string name="diagnostics_share_warning">完整诊断包含应用包名、进程信息和唤醒组件。请确认接收方可以查看这些信息。</string>
     <string name="action_stop_now">立即停止</string>
     <string name="action_stop_all">全部停止</string>
     <string name="action_see_all">查看全部</string>

@@ -51,6 +51,15 @@ class KeepAlivePolicyTest {
         assertEquals(950, KeepAlivePolicy.adjust(950, null))
     }
 
+    @Test fun eligibilityAndRecencyAreAppliedBeforeTheSampleLimitAndRssBudget() {
+        val views = (1..140).map(::view)
+        val records = (1..140).map { index ->
+            if (index > 70) process(index, 2_000_000).copy(nativeAdj = 850) else process(index, 500_000)
+        }
+        assertEquals((70 downTo 7).toList(), KeepAlivePolicy.candidates(views, records).map { it.pid })
+        assertEquals(listOf(70, 69, 68, 67), KeepAlivePolicy.select(views, records, memory).keys.toList())
+    }
+
     @Test fun singleAndBatchPacketsOnlyChangeSelectedCachedScoresAndKeepFlagsAndBuffers() {
         val single = ByteBuffer.allocate(24).apply { putInt(1); putInt(1); putInt(10001); putInt(950); putInt(17); putInt(1) }
         val rewritten = LmkdPriority.rewrite(single) { pid, uid, adj -> if (pid == 1 && uid == 10001) 700 else adj }!!

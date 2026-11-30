@@ -24,6 +24,7 @@ fun SectionHeader(
     title: String,
     modifier: Modifier = Modifier,
     action: String? = null,
+    actionEnabled: Boolean = true,
     onAction: () -> Unit = {},
 ) {
     Row(
@@ -39,7 +40,7 @@ fun SectionHeader(
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
         )
-        if (action != null) TextButton(onClick = onAction) { Text(action) }
+        if (action != null) TextButton(onClick = onAction, enabled = actionEnabled) { Text(action) }
     }
 }
 

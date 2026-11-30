@@ -6,6 +6,8 @@
         <package android:name="io.github.user4ooksk.stopcard.test.a" />
         <package android:name="io.github.user4ooksk.stopcard.test.b" />
         <package android:name="io.github.user4ooksk.stopcard.test.c" />
+        <package android:name="io.github.user4ooksk.stopcard.test.shareda" />
+        <package android:name="io.github.user4ooksk.stopcard.test.sharedb" />
     </queries>
     <application android:label="${probeLabel}" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:resizeableActivity="true">

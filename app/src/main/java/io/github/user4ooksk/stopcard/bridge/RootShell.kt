@@ -1,180 +1,287 @@
 package io.github.user4ooksk.stopcard.bridge
 
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
-/**
- * Minimal root shell. It is used only to write the module configuration, read its state/log and
- * install a recovery helper. It is not in the per-event enforcement path.
- *
- * KernelSU's `su` gives the app a root shell. Commands are short and bounded; no user input is
- * interpolated except package names, which are validated by the caller.
- */
-class RootShell {
+class RootShell internal constructor(private val start: (String) -> Process) {
+    constructor() : this({ ProcessBuilder("su", "-c", it).start() })
 
-    data class Result(val code: Int, val output: String) {
-        val ok: Boolean get() = code == 0
+    data class Result(
+        val code: Int,
+        val output: String,
+        val error: String = "",
+        val timedOut: Boolean = false,
+        val truncated: Boolean = false,
+    ) {
+        val ok: Boolean get() = code == 0 && !timedOut && !truncated
+        internal fun diagnostic(): String = when {
+            timedOut -> "Root 操作超时"
+            truncated -> "Root 输出超过大小限制"
+            else -> error.trim().take(240).ifBlank { "Root 操作失败（退出码 $code）" }
+        }
     }
 
-    private var checked = false
-
-    private var granted = false
-
-    @Synchronized
-    fun available(force: Boolean = false): Boolean {
-        if (!checked || force) {
-            val result = exec("id")
-            granted = result.ok && result.output.contains("uid=0")
-            checked = true
-        }
-        return granted
+    sealed interface FileRead {
+        data class Content(val text: String) : FileRead
+        data object Missing : FileRead
+        data class TimedOut(val result: Result) : FileRead
+        data class Failed(val result: Result) : FileRead
     }
 
-    fun exec(command: String, stdin: String? = null, timeoutMs: Long = 8_000): Result {
-        val process = try {
-            ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-        } catch (e: Exception) {
-            return Result(-1, e.message ?: e.javaClass.simpleName)
-        }
-        return try {
-            val writeFailure = java.util.concurrent.atomic.AtomicReference<Exception?>()
-            val writer = Thread {
-                try {
-                    if (stdin != null) {
-                        process.outputStream.use { it.write(stdin.toByteArray(Charsets.UTF_8)) }
-                    } else {
-                        process.outputStream.close()
-                    }
-                } catch (e: Exception) {
-                    writeFailure.set(e)
-                }
-            }.apply {
-                isDaemon = true
-                start()
+    private val accessMutex = Mutex()
+    private var access: Result? = null
+
+    internal suspend fun probe(force: Boolean = false): Result = accessMutex.withLock {
+        if (!force) access?.let { return@withLock it }
+        val result = exec("id -u")
+        if (!result.timedOut) access = result
+        result
+    }
+
+    suspend fun available(force: Boolean = false): Boolean = probe(force).let { it.ok && it.output.trim() == "0" }
+
+    suspend fun exec(command: String, stdin: String? = null, timeoutMs: Long = 8_000): Result =
+        execute(command, stdin?.toByteArray(Charsets.UTF_8), timeoutMs, MAX_FILE_BYTES)
+
+    private suspend fun execute(command: String, stdin: ByteArray?, timeoutMs: Long, outputLimit: Int): Result =
+        runInterruptible(Dispatchers.IO) {
+            val process = try {
+                start(command)
+            } catch (e: IOException) {
+                return@runInterruptible Result(-1, "", e.message.orEmpty())
+            } catch (e: SecurityException) {
+                return@runInterruptible Result(-1, "", e.message.orEmpty())
             }
-            val output = StringBuffer()
-            val reader = Thread {
+            val failure = AtomicReference<IOException?>()
+            val stdout = BoundedOutput(outputLimit)
+            val stderr = BoundedOutput(MAX_ERROR_BYTES)
+            fun worker(name: String, block: () -> Unit) = Thread({
                 try {
-                    process.inputStream.bufferedReader().use { stream -> drainStream(stream, output) }
-                } catch (_: Exception) {
+                    block()
+                } catch (e: IOException) {
+                    failure.compareAndSet(null, e)
                 }
-            }.apply {
-                isDaemon = true
-                start()
+            }, name).apply { isDaemon = true; start() }
+
+            val readers = listOf(
+                worker("stop-card-root-stdout") { stdout.drain(process.inputStream) },
+                worker("stop-card-root-stderr") { stderr.drain(process.errorStream) },
+            )
+            val writer = worker("stop-card-root-stdin") {
+                process.outputStream.use { if (stdin != null) it.write(stdin) }
             }
-            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!finished) process.destroyForcibly()
-            writer.join(500)
-            reader.join(500)
-            val complete = finished && !writer.isAlive && !reader.isAlive && writeFailure.get() == null
-            Result(if (complete) process.exitValue() else -1, output.toString())
-        } catch (e: Exception) {
-            runCatching { process.destroyForcibly() }
-            Result(-1, e.message ?: e.javaClass.simpleName)
+            try {
+                val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                val exited = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                for (thread in readers + writer) {
+                    val left = deadline - System.nanoTime()
+                    if (exited && left > 0) TimeUnit.NANOSECONDS.timedJoin(thread, left)
+                }
+                val timedOut = !exited || (readers + writer).any { it.isAlive }
+                val code = if (timedOut) -1 else process.exitValue()
+                val streamFailure = failure.get()
+                // A command rejecting its input can close stdin before consuming the payload.
+                val error = listOfNotNull(stderr.text().takeIf { it.isNotBlank() }, streamFailure?.message)
+                    .joinToString("\n")
+                Result(if (code == 0 && streamFailure != null) -1 else code, stdout.text(), error,
+                    timedOut, stdout.truncated || stderr.truncated)
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+                runCatching { process.outputStream.close() }
+                process.waitFor(1, TimeUnit.SECONDS)
+            }
+        }
+
+    suspend fun readFile(path: String, maxBytes: Int = MAX_FILE_BYTES, timeoutMs: Long = 8_000): FileRead {
+        require(maxBytes in 1..MAX_FILE_BYTES)
+        val target = quote(path)
+        val shared = path.startsWith("${ModuleProtocol.DIR}/")
+        val parentDir = quote(path.substringBeforeLast('/', ".").ifEmpty { "/" })
+        val parents = if (shared) "${quote(ModuleProtocol.DIR)} $parentDir" else parentDir
+        val parent = """
+            ${if (shared) "test -d /data/system && test -x /data/system || exit 73" else ""}
+            for sc_dir in $parents; do
+                test ! -L "${'$'}sc_dir" || exit 73
+                test -e "${'$'}sc_dir" || exit 66
+                test -d "${'$'}sc_dir" && test -x "${'$'}sc_dir" || exit 73
+            done
+        """
+        val read = if (shared) """
+            exec 0< $target || exit 73
+            sc_open=${'$'}(readlink /proc/${'$'}$/fd/0) || exit 73
+            case "${'$'}sc_open" in $target|$target' (deleted)') ;; *) exit 73 ;; esac
+            test -f /proc/${'$'}$/fd/0 || exit 73
+            head -c ${maxBytes + 1}
+        """ else "head -c ${maxBytes + 1} $target"
+        val result = execute("""
+            $parent
+            test ! -L $target || exit 73
+            test -e $target || exit 66
+            test -f $target && test -r $target || exit 73
+            $read
+        """.trimIndent(), null, timeoutMs, maxBytes)
+        return when {
+            result.timedOut -> FileRead.TimedOut(result)
+            result.ok -> FileRead.Content(result.output)
+            result.code == 66 && !result.truncated -> FileRead.Missing
+            else -> FileRead.Failed(result)
         }
     }
 
-    fun read(path: String): String? {
-        val result = exec("cat ${quote(path)}")
-        return if (result.ok) result.output else null
+    suspend fun readFull(path: String): FileRead = readFile(path, MAX_FILE_BYTES)
+
+    internal suspend fun writeCommand(id: Long, content: String): Result {
+        require(id > 0)
+        return writeAtomic(ModuleProtocol.commandPath(id), content, limit = ModuleProtocol.MAX_COMMAND_BYTES)
     }
 
-    fun readTail(path: String, bytes: Int = 128 * 1024): String? {
-        val result = exec("tail -c ${bytes.coerceIn(1_024, 512 * 1_024)} ${quote(path)}")
-        return if (result.ok) result.output else null
-    }
+    suspend fun writeConfiguration(content: String, expected: String?): Result =
+        writeAtomic(ModuleProtocol.CONFIG, content, expected?.let(::digest) ?: "absent", ModuleProtocol.MAX_CONFIG_BYTES)
 
-    fun write(path: String, content: String): Boolean {
-        require(path != ModuleProtocol.CONFIG) { "Use configuration compare-and-swap" }
-        return writeAtomic(path, content).ok
+    private suspend fun writeAtomic(path: String, content: String, expected: String? = null, limit: Int): Result {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.size > limit) return Result(76, "", "内容超过 $limit 字节限制")
+        return execute(atomicWriteCommand(path, expected), bytes, 8_000, MAX_FILE_BYTES)
     }
-
-    fun writeConfiguration(content: String, expected: String?): Result {
-        val digest = expected?.let { java.security.MessageDigest.getInstance("SHA-256")
-            .digest(it.toByteArray(Charsets.UTF_8)).joinToString("") { byte -> "%02x".format(byte) } } ?: "absent"
-        return writeAtomic(ModuleProtocol.CONFIG, content, digest)
-    }
-
-    private fun writeAtomic(path: String, content: String, expected: String? = null): Result =
-        exec(atomicWriteCommand(path, expected), content)
 
     internal fun atomicWriteCommand(path: String, expected: String? = null): String {
-        val dir = path.substringBeforeLast('/')
-        val tmp = "$path.${System.nanoTime()}.tmp"
-        val compare = if (expected == null) "" else """
-            if test -e ${quote(path)}; then
-                test ! -L ${quote(path)} || exit 74
-                sc_hash=${'$'}(sha256sum ${quote(path)})
+        val base = if (path.startsWith("${ModuleProtocol.DIR}/")) ModuleProtocol.DIR else path.substringBeforeLast('/')
+        val target = quote("./" + path.removePrefix("$base/"))
+        val commandDir = if (path.startsWith("${ModuleProtocol.COMMAND_DIR}/")) """
+            sc_directory ./commands
+            restorecon ./commands 2>/dev/null || true
+        """ else ""
+        val replace = """
+            test ! -L $target && { test ! -e $target || test -f $target; } || exit 73
+            mv -fT "${'$'}sc_tmp" $target
+            restorecon $target 2>/dev/null || true
+        """.trimIndent()
+        val install = if (expected == null) replace else configLock("""
+            test ! -L $target || exit 73
+            if test -e $target; then
+                test -f $target || exit 73
+                sc_hash=${'$'}(sha256sum $target)
                 sc_hash=${'$'}{sc_hash%% *}
             else
                 sc_hash=absent
             fi
             test "${'$'}sc_hash" = ${quote(expected)} || exit 74
-        """.trimIndent()
-        // Toybox accepts an FD only. FD 0 survives exec even when a shell closes higher FDs.
-        // Receive the JSON first; the subshell then owns the lock FD until after the rename.
-        val replace = if (expected == null) "mv -f \"${'$'}sc_tmp\" ${quote(path)}" else """
-            touch ${quote("$dir/config.lock")}
-            chmod 0600 ${quote("$dir/config.lock")}
-            (
-                flock -n 0 || exit 75
-                $compare
-                mv -f "${'$'}sc_tmp" ${quote(path)}
-            ) < ${quote("$dir/config.lock")}
-        """.trimIndent()
+            $replace
+        """.trimIndent())
         return """
-            set -eu
-            umask 077
-            mkdir -p ${quote(dir)}
-            chown 0:1000 ${quote(dir)}
-            chmod 0770 ${quote(dir)}
-            sc_tmp=${quote(tmp)}
+            ${prepareSharedDirectory(base)}
+            $commandDir
+            test ! -L $target || exit 73
+            sc_tmp=.root/.write.${'$'}$.${System.nanoTime()}.tmp
+            (set -C; : > "${'$'}sc_tmp") || exit 73
             trap 'rm -f "${'$'}sc_tmp"' EXIT
             cat > "${'$'}sc_tmp"
+            restorecon "${'$'}sc_tmp" 2>/dev/null || true
             chown 0:1000 "${'$'}sc_tmp"
             chmod 0640 "${'$'}sc_tmp"
-            restorecon ${quote(dir)} "${'$'}sc_tmp" 2>/dev/null || true
-            $replace
+            $install
         """.trimIndent()
     }
 
-    fun remove(path: String): Boolean = exec("rm -f ${quote(path)}").ok
+    suspend fun pause(): Boolean = writeAtomic(ModuleProtocol.PAUSE, "paused ${System.currentTimeMillis()}\n",
+        limit = ModuleProtocol.MAX_COMMAND_BYTES).ok
 
-    fun exists(path: String): Boolean = exec("test -e ${quote(path)} && echo 1").output.trim() == "1"
+    internal suspend fun resume(boot: String, pid: Int, configText: String): Result = exec("""
+        ${prepareSharedDirectory(ModuleProtocol.DIR)}
+        ${configLock("""
+            test ! -L ./config.json && test -f ./config.json || exit 74
+            sc_hash=${'$'}(sha256sum ./config.json)
+            test "${'$'}{sc_hash%% *}" = ${quote(digest(configText))} || exit 74
+            test "${'$'}(cat /proc/sys/kernel/random/boot_id)" = ${quote(boot)} || exit 74
+            sc_pid=${'$'}(pidof system_server)
+            test "${'$'}{sc_pid%% *}" = $pid || exit 74
+            test ! -L ./emergency_disabled && test ! -e ./emergency_disabled || exit 74
+            test ! -L ./paused || exit 73
+            rm -f ./paused
+        """.trimIndent())}
+    """.trimIndent())
 
-    fun pause(): Boolean = write(ModuleProtocol.PAUSE, "paused ${System.currentTimeMillis()}\n")
+    suspend fun diagnostics(): String = exec("""
+        echo "uid=$(id -u)"
+        echo "sdk=$(getprop ro.build.version.sdk)"
+        echo "release=$(getprop ro.build.version.release)"
+        if test ! -L ${quote(ModuleProtocol.DIR)}; then
+            ls -ld ${quote(ModuleProtocol.DIR)}
+            ls -l ${quote(ModuleProtocol.DIR)}
+        fi
+    """.trimIndent()).let { listOf(it.output, it.error).filter(String::isNotBlank).joinToString("\n") }
 
-    fun resume(): Boolean = remove(ModuleProtocol.PAUSE)
+    private class BoundedOutput(private val limit: Int) {
+        private val bytes = ByteArrayOutputStream()
+        @Volatile var truncated = false
+            private set
 
-    fun diagnostics(): String = exec(
-        """
-            echo "uid=$(id -u)"
-            echo "sdk=$(getprop ro.build.version.sdk)"
-            echo "release=$(getprop ro.build.version.release)"
-            ls -ld ${quote(ModuleProtocol.DIR)} 2>&1
-            ls -l ${quote(ModuleProtocol.DIR)} 2>&1 | grep -vE '\.tmp$' || true
-            test -e ${quote(ModuleProtocol.PAUSE)} && echo "paused=yes" || echo "paused=no"
-            test -e ${quote(ModuleProtocol.EMERGENCY_DISABLED)} && echo "emergency_disabled=$(head -n 1 ${quote(ModuleProtocol.EMERGENCY_DISABLED)} 2>/dev/null)" || echo "emergency_disabled=no"
-        """.trimIndent(),
-    ).output
-
-    internal fun drainStream(stream: java.io.Reader, output: StringBuffer, maxChars: Int = MAX_OUTPUT_CHARS) {
-        val buffer = CharArray(4096)
-        var drained = 0
-        while (true) {
-            val count = stream.read(buffer)
-            if (count < 0) break
-            val remaining = maxChars - output.length
-            if (remaining > 0) output.append(buffer, 0, minOf(count, remaining))
-            drained += count
-            if (drained > MAX_DRAIN_CHARS) break
+        fun drain(input: InputStream) = input.use { stream ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                val keep = minOf(count, limit - bytes.size())
+                bytes.write(buffer, 0, keep)
+                if (keep < count) truncated = true
+            }
         }
+
+        fun text(): String = bytes.toString(Charsets.UTF_8.name())
     }
 
-    private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+    companion object {
+        private const val MAX_FILE_BYTES = 512 * 1024
+        private const val MAX_ERROR_BYTES = 32 * 1024
 
-    private companion object {
-        const val MAX_OUTPUT_CHARS = 256 * 1024
-        const val MAX_DRAIN_CHARS = 4 * 1024 * 1024
+        internal fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+        private fun digest(text: String) = MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+        private fun prepareSharedDirectory(base: String) = """
+            set -eu
+            umask 077
+            sc_base=${quote(base)}
+            test ! -L "${'$'}sc_base" || exit 73
+            if test ! -d "${'$'}sc_base"; then mkdir "${'$'}sc_base" || test -d "${'$'}sc_base"; fi
+            cd -P "${'$'}sc_base"
+            test "${'$'}(pwd -P)" = "${'$'}sc_base" || exit 73
+            # Sticky ownership protects .root and root-owned controls in the shared directory.
+            chown 0:1000 .
+            chmod 1770 .
+            restorecon . 2>/dev/null || true
+            if test ! -e .root && test ! -L .root; then mkdir -m 0700 .root || test -d .root; fi
+            test ! -L .root && test -d .root && test "${'$'}(stat -c '%u:%g:%a' .root)" = 0:0:700 || exit 73
+            restorecon .root 2>/dev/null || true
+            sc_directory() {
+                test ! -L "${'$'}1" || exit 73
+                if test ! -d "${'$'}1"; then
+                    mkdir "${'$'}1" && chown 0:1000 "${'$'}1" && chmod 0770 "${'$'}1" || exit 73
+                fi
+                test -d "${'$'}1" && test ! -L "${'$'}1" && test "${'$'}(stat -c '%u:%g:%a' "${'$'}1")" = 0:1000:770 || exit 73
+            }
+        """.trimIndent()
+
+        private fun configLock(action: String) = """
+            (set -C; : > .root/config.lock) 2>/dev/null || true
+            test ! -L .root/config.lock && test -f .root/config.lock &&
+                test "${'$'}(stat -c '%u:%g:%a' .root/config.lock)" = 0:0:600 || exit 73
+            (
+                flock -n 0 || exit 75
+                $action
+            ) < .root/config.lock
+        """.trimIndent()
     }
 }

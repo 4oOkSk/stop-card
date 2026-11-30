@@ -89,6 +89,33 @@ class RulesRepositoryTest {
         assertTrue(rules.all().isEmpty())
     }
 
+    @Test fun frozenBatchSkipsChangedAndMissingInstallations() = runBlocking {
+        val targets = listOf("a" to a, "b" to b, "c" to c)
+        installed["a"] = a.copy(installedAt = 2)
+        installed.remove("b")
+        val result = rules.decideSnapshot(targets, RuleMode.ALLOW)
+        assertEquals(2, result.skipped)
+        assertEquals(1, result.changed)
+        assertEquals(setOf("c"), rules.all().keys)
+        assertEquals(1, rules.undo(result.batch))
+        assertTrue(rules.all().isEmpty())
+    }
+
+    @Test fun cleanupDoesNotDeleteNewRulesOrRulesForReinstalledPackages() = runBlocking {
+        rules.decide(listOf("a", "b", "c"), RuleMode.ALLOW)
+        val expectedMissing = rules.all().mapValues { it.value.identity }
+        val replacement = a.copy(installedAt = 2)
+        installed["a"] = replacement
+        rules.setAllowed("a", true)
+        installed["b"] = b.copy(installedAt = 2)
+        installed.remove("c")
+
+        assertEquals(1, rules.deleteStale(expectedMissing))
+        assertEquals(replacement, rules.all().getValue("a").identity)
+        assertEquals(b, rules.all().getValue("b").identity)
+        assertFalse("c" in rules.all())
+    }
+
     private class MemoryRules : RuleDao {
         private val records = MutableStateFlow<List<RuleEntity>>(emptyList())
         var failWrite = false

@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.SystemClock
+import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -15,44 +17,56 @@ import io.github.user4ooksk.stopcard.data.InstalledApps
 import io.github.user4ooksk.stopcard.data.RulesRepository
 import io.github.user4ooksk.stopcard.data.SettingsRepository
 import io.github.user4ooksk.stopcard.data.db.StopDatabase
+import io.github.user4ooksk.stopcard.model.ControlResult
 import io.github.user4ooksk.stopcard.module.SystemFacts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+data class ClearHistoryResult(val local: Local, val module: ModuleClient.CommandOutcome) {
+    sealed interface Local {
+        data object Cleared : Local
+        data class Failed(val message: String) : Local
+    }
+}
 
 /** Process-wide singletons. Created once in [StopApp]. */
 class AppGraph(val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    val settings = SettingsRepository(context)
     private val database = StopDatabase.create(context)
     private val identities = SystemFacts(context)
-    val rules = RulesRepository(database.rules(), identities::currentIdentity)
+
+    val settings = SettingsRepository(context, scope)
     val events = EventsRepository(context, database.events())
     val apps = InstalledApps(context)
-    val icons = AppIcons(context)
+    val rules = RulesRepository(database.rules(), identities::currentIdentity, apps::isInstalled)
+    val icons = AppIcons(context, scope)
     val module = ModuleClient(context, scope)
+    val sync = ConfigSync(scope, settings, rules, apps, module, context.packageName)
 
-    @Volatile
-    private var foreground = false
-    private var lastPrune = 0L
+    enum class BackgroundOperation { APPS, HISTORY, PACKAGE_WATCH }
 
-    val sync = ConfigSync(
-        scope = scope,
-        settings = settings,
-        rules = rules,
-        apps = apps,
-        module = module,
-        selfPackage = context.packageName,
-    )
+    private val _backgroundErrors = MutableStateFlow<Map<BackgroundOperation, String>>(emptyMap())
+    val backgroundErrors: StateFlow<Map<BackgroundOperation, String>> = _backgroundErrors.asStateFlow()
+    private val controlMutex = Mutex()
+    private val historyMutex = Mutex()
+
+    @Volatile private var foreground = false
+    private var lastPrune = -60_000L
 
     fun start() {
         module.start()
         sync.start()
-        scope.launch { refreshAppsAndCleanRules() }
-        scope.launch { events.prune() }
+        scope.launch { recover(BackgroundOperation.HISTORY) { events.prune() } }
         scope.launch { backgroundSync() }
         val packageFilter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -63,16 +77,24 @@ class AppGraph(val context: Context) {
         }
         val packageReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (foreground) scope.launch { refreshAppsAndCleanRules() }
+                val packageName = intent?.data?.schemeSpecificPart ?: return
+                apps.markChanged(packageName)
+                icons.invalidate(packageName)
+                if (foreground) refreshAppsInBackground()
             }
         }
-        runCatching { context.registerReceiver(packageReceiver, packageFilter) }
+        try {
+            context.registerReceiver(packageReceiver, packageFilter, Context.RECEIVER_NOT_EXPORTED)
+        } catch (e: Exception) {
+            reportError(BackgroundOperation.PACKAGE_WATCH, e)
+        }
+        refreshAppsInBackground()
         ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     foreground = true
                     module.setActive(true)
-                    scope.launch { refreshAppsAndCleanRules() }
+                    refreshAppsInBackground()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     foreground = false
@@ -83,61 +105,110 @@ class AppGraph(val context: Context) {
         })
     }
 
-    private suspend fun refreshAppsAndCleanRules() {
-        val installed = apps.refresh().keys
-        if (installed.isEmpty()) return
-        val stale = rules.all().keys - installed
-        if (stale.isNotEmpty()) rules.delete(stale)
+    private fun refreshAppsInBackground() {
+        scope.launch { recover(BackgroundOperation.APPS) { refreshAppsAndCleanRules() } }
     }
 
-    /** Pulls the module's JSONL log at a low rate; the module keeps events if the app is away. */
+    private suspend fun refreshAppsAndCleanRules() {
+        val installed = apps.refresh()
+        if (installed.isEmpty()) return
+        val missing = rules.all().filterKeys { it !in installed }.mapValues { it.value.identity }
+        rules.deleteStale(missing)
+    }
+
     private suspend fun backgroundSync() {
         while (true) {
-            if (foreground && module.state.value is ModuleClient.State.Connected) syncEvents()
+            if (foreground && module.state.value is ModuleClient.State.Connected) {
+                recover(BackgroundOperation.HISTORY) { syncEvents() }
+            }
+            if (foreground && BackgroundOperation.APPS in backgroundErrors.value) {
+                recover(BackgroundOperation.APPS) { refreshAppsAndCleanRules() }
+            }
             delay(EVENT_SYNC_MS)
         }
     }
 
+    private suspend fun recover(operation: BackgroundOperation, action: suspend () -> Unit) {
+        try {
+            action()
+            _backgroundErrors.update { it - operation }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportError(operation, e)
+        }
+    }
+
+    private fun reportError(operation: BackgroundOperation, error: Exception) {
+        Log.w("StopCard/AppGraph", "Background ${operation.name} failed", error)
+        _backgroundErrors.update { it + (operation to (error.message ?: "后台更新失败")) }
+    }
+
     suspend fun syncEvents() {
-        val after = events.latestId()
-        val incoming = module.readEvents(after)
-        if (incoming.isNotEmpty()) events.add(incoming)
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastPrune > 60_000) { events.prune(); lastPrune = now }
+        historyMutex.withLock {
+            events.importLatest(module::readEvents)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastPrune >= 60_000) {
+                events.prune()
+                lastPrune = now
+            }
+        }
     }
 
-    suspend fun stopNow(packages: Collection<String>): Boolean {
-        val submitted = module.stopNow(packages)
-        if (submitted) {
-            delay(600)
-            module.refresh()
-            syncEvents()
+    suspend fun clearHistory(): ClearHistoryResult = historyMutex.withLock {
+        val cutoff = try {
+            module.readEvents(0).maxOfOrNull { it.id } ?: 0L
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportError(BackgroundOperation.HISTORY, e)
+            0L
         }
-        return submitted
+        val local = try {
+            events.clear(cutoff)
+            ClearHistoryResult.Local.Cleared
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ClearHistoryResult.Local.Failed(e.message ?: "清除本地记录失败")
+        }
+        ClearHistoryResult(local, module.clearModuleLog())
     }
 
-    suspend fun stopAllCards(): Boolean {
-        val submitted = module.stopAllCards()
-        if (submitted) {
-            delay(600)
-            module.refresh()
-            syncEvents()
+    suspend fun stopNow(packages: Collection<String>): ModuleClient.CommandOutcome {
+        val outcome = module.stopNow(packages)
+        if (outcome is ModuleClient.CommandOutcome.Completed) {
+            scope.launch { recover(BackgroundOperation.HISTORY) { syncEvents() } }
         }
-        return submitted
+        return outcome
     }
 
-    /** Pauses or resumes both the module flag and the app-side switch. */
-    suspend fun setProtectionEnabled(enabled: Boolean): Boolean {
-        if (enabled && (module.state.value as? ModuleClient.State.Connected)?.module?.emergencyDisabled == true) {
-            module.refresh()
-            return false
+    suspend fun finishOnboarding(observeOnly: Boolean): ControlResult = control {
+        sync.setProtection(enabled = true) {
+            it.copy(onboarded = true, protectionEnabled = true, observeOnly = observeOnly)
         }
-        // Withdraw permission before slower preference/config updates when pausing.
-        if (!enabled && !module.setPaused(true)) return false
-        settings.update { it.copy(protectionEnabled = enabled) }
-        val ok = !enabled || module.setPaused(false)
-        module.refresh()
-        return ok
+    }
+
+    suspend fun setProtectionEnabled(enabled: Boolean): ControlResult = control {
+        if (!settings.current().onboarded) return@control ControlResult.Failed("请先完成配置")
+        sync.setProtection(enabled) { it.copy(protectionEnabled = enabled) }
+    }
+
+    suspend fun toggleProtection(): ControlResult = control {
+        val current = settings.current()
+        if (!current.onboarded) return@control ControlResult.Failed("请先完成配置")
+        val paused = !current.protectionEnabled || module.hasPauseMarker()
+        sync.setProtection(enabled = paused) { it.copy(protectionEnabled = paused) }
+    }
+
+    private suspend fun control(action: suspend () -> ControlResult): ControlResult = controlMutex.withLock {
+        try {
+            action()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ControlResult.Failed(e.message ?: "暂停或恢复操作失败")
+        }
     }
 
     private companion object {

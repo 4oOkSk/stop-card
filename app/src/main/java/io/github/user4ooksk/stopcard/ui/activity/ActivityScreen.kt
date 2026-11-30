@@ -56,7 +56,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.user4ooksk.stopcard.AppGraph.BackgroundOperation
 import io.github.user4ooksk.stopcard.R
+import io.github.user4ooksk.stopcard.ui.MainViewModel
 import io.github.user4ooksk.stopcard.ui.activity.ActivityViewModel.Filter
 import io.github.user4ooksk.stopcard.ui.components.AppIcon
 import io.github.user4ooksk.stopcard.ui.components.StopEmblem
@@ -67,10 +69,13 @@ import io.github.user4ooksk.stopcard.ui.timeOfDay
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun ActivityScreen(contentPadding: PaddingValues, darkTheme: Boolean) {
+fun ActivityScreen(main: MainViewModel, contentPadding: PaddingValues, darkTheme: Boolean) {
     val viewModel = graphViewModel { ActivityViewModel(it) }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val filter by viewModel.filter.collectAsStateWithLifecycle()
+    val clearing by main.clearingHistory.collectAsStateWithLifecycle()
+    val backgroundErrors by main.backgroundErrors.collectAsStateWithLifecycle()
+    val historyError = BackgroundOperation.HISTORY in backgroundErrors
     var menuOpen by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -84,7 +89,9 @@ fun ActivityScreen(contentPadding: PaddingValues, darkTheme: Boolean) {
                 title = { Text(stringResource(R.string.activity_title)) },
                 scrollBehavior = scrollBehavior,
                 actions = {
-                    if (!state.isEmpty) {
+                    if (clearing) {
+                        Text("正在清除…", Modifier.padding(horizontal = 12.dp))
+                    } else {
                         Box {
                             IconButton(onClick = { menuOpen = true }) {
                                 Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.action_more))
@@ -92,7 +99,10 @@ fun ActivityScreen(contentPadding: PaddingValues, darkTheme: Boolean) {
                             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.menu_clear_history)) },
-                                    onClick = { menuOpen = false; confirmClear = true },
+                                    onClick = {
+                                        menuOpen = false
+                                        confirmClear = true
+                                    },
                                 )
                             }
                         }
@@ -101,7 +111,7 @@ fun ActivityScreen(contentPadding: PaddingValues, darkTheme: Boolean) {
             )
         },
     ) { padding ->
-        if (!state.loading && state.isEmpty) {
+        if (!state.loading && state.isEmpty && !historyError) {
             EmptyActivity(Modifier.padding(padding).padding(bottom = contentPadding.calculateBottomPadding()))
             return@Scaffold
         }
@@ -112,6 +122,9 @@ fun ActivityScreen(contentPadding: PaddingValues, darkTheme: Boolean) {
                 bottom = contentPadding.calculateBottomPadding() + 16.dp,
             ),
         ) {
+            if (historyError) item(key = "history-error") {
+                Text("记录同步失败。请检查模块状态，或在设置中查看诊断。", Modifier.padding(16.dp))
+            }
             item(key = "chart") {
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -227,8 +240,12 @@ fun ActivityScreen(contentPadding: PaddingValues, darkTheme: Boolean) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text(stringResource(R.string.menu_clear_history)) },
+            text = { Text("将清除本地记录和模块日志。") },
             confirmButton = {
-                TextButton(onClick = { viewModel.clearHistory(); confirmClear = false }) {
+                TextButton(enabled = !clearing, onClick = {
+                    confirmClear = false
+                    main.clearHistory()
+                }) {
                     Text(stringResource(R.string.menu_clear_history))
                 }
             },

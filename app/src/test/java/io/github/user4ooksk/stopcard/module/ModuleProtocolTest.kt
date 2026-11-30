@@ -29,6 +29,9 @@ class ModuleProtocolTest {
         assertEquals(7L, parsed.configGeneration)
         assertTrue(parsed.ready && parsed.observeOnly)
         assertTrue(parsed.diagnosticDetails.containsKey("truncated_state"))
+        assertTrue(parsed.stateTruncated)
+        assertTrue(!parsed.appsComplete)
+        assertTrue(parsed.essentialComplete)
     }
 
     @Test
@@ -141,7 +144,7 @@ class ModuleProtocolTest {
         )
         val nonPrimary = valid.toJson().replace("\"userId\":0", "\"userId\":10")
         assertEquals(null, ModuleProtocol.Config.fromJson(nonPrimary))
-        val incomplete = """{"protocol":1,"enabled":true,"userId":0,"selfPackage":"io.github.user4ooksk.stopcard"}"""
+        val incomplete = """{"protocol":2,"enabled":true,"userId":0,"selfPackage":"io.github.user4ooksk.stopcard"}"""
         assertEquals(null, ModuleProtocol.Config.fromJson(incomplete))
     }
 
@@ -185,6 +188,9 @@ class ModuleProtocolTest {
         assertEquals("stale_heartbeat", ModuleProtocol.stateIssue(state, "boot", 16001, 2))
         assertEquals("different_agent", ModuleProtocol.stateIssue(state, "boot", 2000, 3))
         assertEquals("different_agent", ModuleProtocol.stateIssue(state.copy(uid = 0), "boot", 2000, 2))
+        assertNull(ModuleProtocol.stateIssue(state, "boot", 2000, 2, expectedPid = 42))
+        assertNull(ModuleProtocol.stateIssue(state, "boot", 2000, 2, expectedPid = 0))
+        assertEquals("different_agent", ModuleProtocol.stateIssue(state, "boot", 2000, 2, expectedPid = 43))
     }
 
     @Test fun `configuration rejects coerced numbers and malformed identity sets`() {
@@ -215,5 +221,53 @@ class ModuleProtocolTest {
         assertEquals(state, ModuleProtocol.ModuleState.fromJson(state.toJson()))
         val legacyJson = JSONObject(state.toJson()).apply { remove("emergencyDisabled") }.toString()
         assertEquals(false, ModuleProtocol.ModuleState.fromJson(legacyJson)!!.emergencyDisabled)
+    }
+
+    @Test fun `version two documents reject missing required fields`() {
+        val config = JSONObject(config().toJson()).apply { remove("extraKeepAlive") }
+        assertNull(ModuleProtocol.Config.fromJson(config.toString()))
+        val command = ModuleProtocol.Command(1, 10, 1000, clearLog = true)
+        for (key in listOf("expiresAt", "stop", "identities", "configGeneration")) {
+            assertNull(key, ModuleProtocol.Command.fromJson(JSONObject(command.toJson()).apply { remove(key) }.toString()))
+        }
+        for (key in listOf("bootId", "ready", "apps", "pid", "heartbeatElapsed")) {
+            val state = JSONObject(ModuleProtocol.ModuleState().toJson()).apply { remove(key) }
+            assertNull(key, ModuleProtocol.ModuleState.fromJson(state.toString()))
+        }
+    }
+
+    @Test fun `state completeness round trips and older version two states retain defaults`() {
+        val state = ModuleProtocol.ModuleState(appsComplete = false, essentialComplete = false,
+            runningSampleOk = false, stateTruncated = true)
+        assertEquals(state, ModuleProtocol.ModuleState.fromJson(state.toJson()))
+        val oldState = JSONObject(state.toJson()).apply {
+            for (key in listOf("appsComplete", "essentialComplete", "runningSampleOk", "stateTruncated")) remove(key)
+        }
+        assertEquals(ModuleProtocol.ModuleState(), ModuleProtocol.ModuleState.fromJson(oldState.toString()))
+    }
+
+    @Test fun `new commands use boot and elapsed time and legacy commands use wall time`() {
+        val legacy = ModuleProtocol.Command(1, 10, 10_000, clearLog = true)
+        val timed = legacy.copy(bootId = "boot", expiresElapsed = 70_001)
+        assertEquals(timed, ModuleProtocol.Command.fromJson(timed.toJson()))
+        assertTrue(timed.isCurrent("boot", 10_001, -1))
+        assertTrue(timed.isCurrent("boot", 70_001, 1_000_000))
+        assertTrue(!timed.isCurrent("boot", 10_000, 0))
+        assertTrue(!timed.isCurrent("boot", 70_002, 0))
+        assertTrue(!timed.isCurrent("another-boot", 70_000, 0))
+        assertTrue(legacy.isCurrent("boot", 1, 10_000))
+        assertTrue(!legacy.isCurrent("boot", 1, 10_001))
+        assertNull(ModuleProtocol.Command.fromJson(JSONObject(timed.toJson()).apply { remove("bootId") }.toString()))
+        assertNull(ModuleProtocol.Command.fromJson(JSONObject(timed.toJson()).apply { remove("expiresElapsed") }.toString()))
+        assertNull(ModuleProtocol.Command.fromJson(JSONObject(timed.toJson()).put("expiresElapsed", "70001").toString()))
+        assertNull(ModuleProtocol.Command.fromJson(timed.copy(bootId = "").toJson()))
+    }
+
+    @Test fun `control transport size limits count multibyte UTF-8 characters`() {
+        val config = JSONObject(config().toJson()).put("padding", "点".repeat(ModuleProtocol.MAX_CONFIG_BYTES / 3))
+        assertNull(ModuleProtocol.Config.fromJson(config.toString()))
+        val command = ModuleProtocol.Command(1, 10, 10_000, clearLog = true)
+        val doc = JSONObject(command.toJson()).put("padding", "点".repeat(ModuleProtocol.MAX_COMMAND_BYTES / 3))
+        assertNull(ModuleProtocol.Command.fromJson(doc.toString()))
     }
 }

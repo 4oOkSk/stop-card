@@ -8,6 +8,8 @@ import androidx.compose.ui.res.stringResource
 import io.github.user4ooksk.stopcard.R
 import io.github.user4ooksk.stopcard.model.StopEvent
 import io.github.user4ooksk.stopcard.model.StopReason
+import io.github.user4ooksk.stopcard.policy.EntryKind
+import io.github.user4ooksk.stopcard.ui.activity.wakeEntry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -40,28 +42,31 @@ fun reasonLabel(reason: StopReason): String = when (reason) {
 }
 
 @Composable
-fun eventSummary(event: StopEvent): String = when (event.reason) {
-    StopReason.OBSERVE -> if ("closed_background" in event.detail) "观察：本来会拦截后台唤醒" else "观察：本来会停止"
-    StopReason.BLOCKED -> when {
-        event.detail == "shared_uid_or_role" -> "共享进程或角色保护，未停止"
-        else -> {
-            val kind = when (event.detail.substringBefore(':')) {
-                "process" -> "进程启动"
-                "service" -> "服务启动"
-                "bind" -> "服务绑定"
-                "broadcast" -> "广播唤醒"
-                "provider" -> "内容提供器"
-                "job" -> "计划任务"
-                "alarm" -> "闹钟唤醒"
-                "notification" -> "通知入队"
-                else -> "后台唤醒"
-            }
-            val caller = event.detail.substringAfter("from=", "").substringBefore(';').trim()
-            if (caller.isNotBlank() && caller != "unknown_or_system") "已拦截$kind · 来自 $caller" else "已拦截$kind"
-        }
+fun eventSummary(event: StopEvent): String {
+    val wake = event.wakeEntry()
+    if (wake != null) {
+        val action = if (event.reason == StopReason.OBSERVE) "观察：本来会拦截" else "已拦截"
+        val caller = wake.caller?.let { " · 来自 $it" }.orEmpty()
+        return "$action${entryLabel(wake.kind)}$caller"
     }
-    StopReason.ERROR -> if (event.detail.isNotBlank()) "状态或执行错误 · ${event.detail.take(80)}" else "状态或执行错误"
-    else -> reasonLabel(event.reason)
+    return when {
+        event.reason == StopReason.BLOCKED && event.detail == "shared_uid_or_role" -> "共享进程或角色保护，未停止"
+        event.reason == StopReason.ERROR && event.detail.isNotBlank() -> "状态或执行错误 · ${event.detail.take(80)}"
+        else -> reasonLabel(event.reason)
+    }
+}
+
+private fun entryLabel(kind: EntryKind): String = when (kind) {
+    EntryKind.ACTIVITY -> "页面启动"
+    EntryKind.SERVICE -> "服务启动"
+    EntryKind.BIND -> "服务绑定"
+    EntryKind.BROADCAST -> "广播唤醒"
+    EntryKind.PROVIDER -> "内容提供器"
+    EntryKind.JOB -> "计划任务"
+    EntryKind.ALARM -> "闹钟唤醒"
+    EntryKind.PENDING_INTENT -> "延迟操作"
+    EntryKind.PROCESS -> "进程启动"
+    EntryKind.NOTIFICATION -> "通知入队"
 }
 
 @Composable

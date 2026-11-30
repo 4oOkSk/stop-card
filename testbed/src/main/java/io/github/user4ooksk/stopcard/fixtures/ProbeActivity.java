@@ -8,15 +8,21 @@ import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.*;
 import android.os.Process;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.util.Rational;
 import android.widget.*;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import java.util.stream.Collectors;
 
-/** Three small, local-only test apps. Each native entry records its own PID and monotonic time. */
+/** Local-only test apps. Each native entry records its own PID, UID and monotonic time. */
 public class ProbeActivity extends Activity {
     private static final String BASE = "io.github.user4ooksk.stopcard.test.";
     private static final String CLASS = "io.github.user4ooksk.stopcard.fixtures.ProbeActivity";
+    private static final int NOTIFICATION_ID = 1;
+    private static final String POST_ELAPSED_NANOS = BASE + "postElapsedNanos";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView output;
     private LinearLayout column;
@@ -38,7 +44,7 @@ public class ProbeActivity extends Activity {
         setContentView(scroll);
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("probe", "Test events", NotificationManager.IMPORTANCE_DEFAULT));
         TextView title = new TextView(this);
-        title.setText(getPackageName() + "\nPID " + Process.myPid() + " · target " + target());
+        title.setText(getPackageName() + "\nPID " + Process.myPid() + " · UID " + Process.myUid() + " · target " + target());
         column.addView(title);
         button("New document card", () -> startActivity(new Intent(this, ProbeActivity.class)
             .setData(Uri.parse("stopcard:document/" + SystemClock.elapsedRealtimeNanos()))
@@ -91,12 +97,15 @@ public class ProbeActivity extends Activity {
             getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 8_000, pending);
             event("alarm registered; delivery time is set by Android");
         });
-        button("Post own notification after 5 s", () -> later(() -> notify(this, getPackageName(), false)));
-        button("Allow A as notification delegate", () -> {
-            getSystemService(NotificationManager.class).setNotificationDelegate(BASE + "a");
-            event("notification delegate " + BASE + "a");
+        button("Post own notification after 5 s", () -> later(() -> postNotification(getPackageName(), false)));
+        String delegate = getPackageName().startsWith(BASE + "shared") ? target() : BASE + "a";
+        button("Allow " + (delegate.equals(BASE + "a") ? "A" : delegate) + " as notification delegate", () -> {
+            getSystemService(NotificationManager.class).setNotificationDelegate(delegate);
+            event("notification delegate " + delegate);
         });
-        button("Post delegated notification for target", () -> notify(this, target(), true));
+        button("Post delegated notification for target", () -> postNotification(target(), true));
+        button("Check active notifications", () -> event("notification activeIds="
+            + notificationIds(getSystemService(NotificationManager.class).getActiveNotifications())));
         button("Start own foreground Service", () -> startForegroundService(new Intent(this, ForegroundProbe.class)));
         button("Stop own foreground Service", () -> stopService(new Intent(this, ForegroundProbe.class)));
         button("Query target Provider now", () -> {
@@ -123,12 +132,20 @@ public class ProbeActivity extends Activity {
         button("Refresh local event log", this::refresh);
         output = new TextView(this);
         column.addView(output);
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
         event("Activity created " + getTaskId());
         refresh();
     }
 
-    private String target() { return BASE + (getPackageName().endsWith(".a") ? "b" : getPackageName().endsWith(".b") ? "c" : "a"); }
+    private String target() {
+        return BASE + switch (getPackageName()) {
+            case BASE + "a" -> "b";
+            case BASE + "b" -> "c";
+            case BASE + "shareda" -> "sharedb";
+            case BASE + "sharedb" -> "shareda";
+            default -> "a";
+        };
+    }
     private static Intent component(String pkg, String name) { return new Intent("io.github.user4ooksk.stopcard.PROBE").setComponent(new ComponentName(pkg, name)).addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES); }
     private void button(String text, Runnable action) {
         Button button = new Button(this);
@@ -156,7 +173,8 @@ public class ProbeActivity extends Activity {
     private void event(String message) { record(this, message); refresh(); }
     private void refresh() { if (output != null) output.setText(getSharedPreferences("events", MODE_PRIVATE).getString("lines", "")); }
     private static synchronized void record(Context context, String message) {
-        String line = SystemClock.elapsedRealtime() + " " + context.getPackageName() + " pid=" + Process.myPid() + " " + message;
+        String line = SystemClock.elapsedRealtime() + " " + context.getPackageName() + " pid=" + Process.myPid()
+            + " uid=" + Process.myUid() + " processStartElapsedMs=" + Process.getStartElapsedRealtime() + " " + message;
         Log.i("StopCardFixture", line);
         var prefs = context.getSharedPreferences("events", MODE_PRIVATE);
         String lines = prefs.getString("lines", "") + line + "\n";
@@ -169,11 +187,31 @@ public class ProbeActivity extends Activity {
             .setContentTitle("Stop Card test event").setContentText(context.getPackageName())
             .setContentIntent(PendingIntent.getActivity(context, 1, new Intent(context, ProbeActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build();
     }
-    private static void notify(Context context, String pkg, boolean delegated) {
-        NotificationManager manager = context.getSystemService(NotificationManager.class);
-        Notification notification = notification(context);
-        if (delegated) manager.notifyAsPackage(pkg, "probe", 1, notification); else manager.notify(1, notification);
-        record(context, "notification returned owner=" + pkg + " delegated=" + delegated);
+    private void postNotification(String owner, boolean delegated) {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        Notification notification = notification(this);
+        long postElapsedNanos = SystemClock.elapsedRealtimeNanos();
+        notification.extras.putLong(POST_ELAPSED_NANOS, postElapsedNanos);
+        String tag = delegated ? "probe" : null;
+        if (delegated) manager.notifyAsPackage(owner, tag, NOTIFICATION_ID, notification);
+        else manager.notify(NOTIFICATION_ID, notification);
+
+        // Posting is asynchronous. The timestamp distinguishes another post with the same ID.
+        handler.postDelayed(() -> attempt(() -> {
+            StatusBarNotification[] active = manager.getActiveNotifications();
+            boolean activeInCaller = Arrays.stream(active).anyMatch(entry ->
+                entry.getPackageName().equals(owner) && entry.getId() == NOTIFICATION_ID
+                    && Objects.equals(entry.getTag(), tag)
+                    && entry.getNotification().extras.getLong(POST_ELAPSED_NANOS) == postElapsedNanos);
+            event("notification owner=" + owner + " delegated=" + delegated + " postedId=" + NOTIFICATION_ID
+                + " activeInCaller=" + activeInCaller + " activeIds=" + notificationIds(active));
+        }), 1_000);
+    }
+
+    private static String notificationIds(StatusBarNotification[] active) {
+        return Arrays.stream(active)
+            .map(entry -> entry.getPackageName() + ":" + entry.getId() + "/" + entry.getTag())
+            .collect(Collectors.joining(", ", "[", "]"));
     }
 
     public static class Flow extends Activity {

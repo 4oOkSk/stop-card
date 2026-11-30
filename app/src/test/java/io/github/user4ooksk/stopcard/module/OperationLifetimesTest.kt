@@ -15,23 +15,25 @@ class OperationLifetimesTest {
         pause(false, 0)
         reconcile(WorldSnapshot(emptyList(), emptySet(), true, "boot"), 1)
     }
-    private fun close(p: PermissionPolicy) = p.removed(TaskKey(0, 1, "boot"), b.packageName, true, 103)
-    private fun end(p: PermissionPolicy, flow: Long, token: String, now: Long) {
-        p.flowActivity(flow, token, false, now)
-        p.finishFlow(flow, now)
+    private fun close(p: PermissionPolicy) {
+        val key = TaskKey(0, 1, "boot")
+        val card = TaskFact(key, b.packageName, setOf(b.packageName), emptySet(), true)
+        p.opened(b.packageName, key, OpenSource.ACTIVITY, 102)
+        p.reconcile(WorldSnapshot(listOf(card), emptySet(), true, "boot"), 102)
+        p.removed(key, b.packageName, true, 103)
     }
 
     @Test fun nativeProviderReleaseRepairsMissingEndCallbackWithoutWaitingForProcessDeath() {
         val p = policy(); val lifetimes = OperationLifetimes()
         val target = CallTarget(b.packageName, "target.app/Provider", EntryKind.PROVIDER)
-        val flow = p.beginFlow(a.packageName, null, target, 100)!!
+        p.beginFlow(a.packageName, null, target, 100)!!
         val record = NativeRecord()
         lifetimes.started("provider", record, Kind.PROVIDER)
-        p.flowActivity(flow, "provider", true, 101); close(p)
+        p.componentStarted("provider", a, target, 101); close(p)
         assertTrue(p.stops(100_000).isEmpty())
         record.alive = false // Native refcount reached zero; no hook notification was delivered.
         lifetimes.review(Kind.PROVIDER, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) {
-            end(p, flow, it, 100_001)
+            p.componentRemoved(it, 100_001)
         }
         assertTrue(p.liveFlowIds().isEmpty())
         assertTrue(p.stops(100_001).isEmpty())
@@ -45,16 +47,16 @@ class OperationLifetimesTest {
         val connection = NativeRecord(); val service = NativeRecord()
         lifetimes.started("connection", connection, Kind.BINDING)
         lifetimes.started("service", service, Kind.SERVICE)
-        p.bind(flow, "connection", target, 101, a); p.flowActivity(flow, "service", true, 102)
-        close(p); p.finishFlow(flow, 104)
+        p.bind(flow, "connection", target, 101, a); p.componentStarted("service", a, target, 102)
+        close(p)
         lifetimes.review(Kind.BINDING, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) { p.unbind(it, 100_000) }
-        lifetimes.review(Kind.SERVICE, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) { end(p, flow, it, 100_000) }
+        lifetimes.review(Kind.SERVICE, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) { p.componentRemoved(it, 100_000) }
         assertTrue(p.stops(100_000).isEmpty())
         connection.alive = false
         lifetimes.review(Kind.BINDING, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) { p.unbind(it, 100_001) }
         assertTrue(p.stops(150_000).isEmpty()) // onDestroy still has a native record.
         service.alive = false
-        lifetimes.review(Kind.SERVICE, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) { end(p, flow, it, 150_001) }
+        lifetimes.review(Kind.SERVICE, p.operationTokens(), { r, _ -> (r as NativeRecord).alive }) { p.componentRemoved(it, 150_001) }
         assertTrue(p.stops(150_001).isEmpty())
         assertEquals(b, p.stops(150_501).single().app)
     }
@@ -63,11 +65,27 @@ class OperationLifetimesTest {
         val p = policy(); val target = CallTarget(b.packageName, "target.app/Service", EntryKind.BIND)
         val flow = p.beginFlow(a.packageName, null, target, 100)!!
         repeat(40) { assertTrue(p.bind(flow, "connection$it", target, 101, a)) }
-        close(p); p.finishFlow(flow, 104)
+        close(p)
         assertTrue(p.stops(100_000).isEmpty())
         repeat(40) { p.unbind("connection$it", 100_001) }
         assertTrue(p.liveFlowIds().isEmpty())
         assertTrue(p.stops(100_001).isEmpty())
         assertEquals(b, p.stops(100_501).single().app)
+    }
+
+    @Test fun staleReconciliationCannotRemoveANewNativeRegistrationForTheSameToken() {
+        val lifetimes = OperationLifetimes()
+        val old = NativeRecord(alive = false)
+        val replacement = NativeRecord()
+        lifetimes.started("token", old, Kind.ACTIVITY)
+        lifetimes.review(Kind.ACTIVITY, setOf("token"), { record, _ ->
+            assertSame(old, record)
+            lifetimes.started("token", replacement, Kind.ACTIVITY)
+            false
+        }) { fail("Replacement was removed") }
+        lifetimes.review(Kind.ACTIVITY, setOf("token"), { record, _ ->
+            assertSame(replacement, record)
+            true
+        }) { fail("Live record was removed") }
     }
 }

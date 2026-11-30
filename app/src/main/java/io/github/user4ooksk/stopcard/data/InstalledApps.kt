@@ -3,6 +3,7 @@ package io.github.user4ooksk.stopcard.data
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import io.github.user4ooksk.stopcard.model.InstalledApp
 import io.github.user4ooksk.stopcard.module.SystemFacts
@@ -18,40 +19,59 @@ import kotlinx.coroutines.withContext
 class InstalledApps(private val context: Context) {
     private val pm = context.packageManager
     private val mutex = Mutex()
+    private val dirty = mutableSetOf<String>()
+    private val identities = SystemFacts(context)
     private val _apps = MutableStateFlow<Map<String, InstalledApp>?>(null)
 
     /** Null until the first load finishes. */
     val apps: StateFlow<Map<String, InstalledApp>?> = _apps.asStateFlow()
 
-    suspend fun get(): Map<String, InstalledApp> = _apps.value ?: refresh()
+    fun markChanged(packageName: String) {
+        synchronized(dirty) { dirty.add(packageName) }
+    }
 
     suspend fun refresh(): Map<String, InstalledApp> = mutex.withLock {
-        withContext(Dispatchers.IO) { load() }.also { _apps.value = it }
-    }
-
-    fun versionName(packageName: String): String? = try {
-        packageInfo(packageName).versionName
-    } catch (_: PackageManager.NameNotFoundException) {
-        null
-    }
-
-    private fun load(): Map<String, InstalledApp> {
-        @Suppress("DEPRECATION")
-        val packages = pm.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES)
-        val identities = SystemFacts(context)
-        return packages.mapNotNull { pkg ->
-            val info = pkg.applicationInfo ?: return@mapNotNull null
-            pkg.packageName to InstalledApp(
-                packageName = pkg.packageName,
-                label = info.loadLabel(pm).toString().ifBlank { pkg.packageName },
-                isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0,
-                identity = identities.identity(pkg),
-            )
-        }.toMap()
+        val changed = synchronized(dirty) { dirty.toSet().also { dirty.clear() } }
+        val previous = _apps.value
+        try {
+            val updated = withContext(Dispatchers.IO) {
+                if (previous == null) load()
+                else if (changed.isEmpty()) previous
+                else previous.toMutableMap().apply {
+                    for (name in changed) {
+                        val app = packageInfo(name)?.toModel()
+                        if (app == null) remove(name) else put(name, app)
+                    }
+                }
+            }
+            _apps.value = updated
+            updated
+        } catch (e: Exception) {
+            synchronized(dirty) { dirty.addAll(changed) }
+            throw e
+        }
     }
 
     @Suppress("DEPRECATION")
-    private fun packageInfo(packageName: String) = pm.getPackageInfo(packageName, 0)
+    private fun load(): Map<String, InstalledApp> = pm.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES)
+        .mapNotNull { it.toModel() }.associateBy { it.packageName }
+
+    private fun PackageInfo.toModel(): InstalledApp? {
+        val info = applicationInfo ?: return null
+        return InstalledApp(
+            packageName = packageName,
+            label = info.loadLabel(pm).toString().ifBlank { packageName },
+            isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+            identity = identities.identity(this),
+            versionName = versionName,
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun packageInfo(packageName: String, flags: Int = PackageManager.GET_SIGNING_CERTIFICATES): PackageInfo? =
+        try { pm.getPackageInfo(packageName, flags) } catch (_: PackageManager.NameNotFoundException) { null }
+
+    internal fun isInstalled(packageName: String): Boolean = packageInfo(packageName, 0) != null
 
     fun launchIntent(packageName: String): Intent? = pm.getLaunchIntentForPackage(packageName)
 

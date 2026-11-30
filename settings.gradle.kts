@@ -18,7 +18,9 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
         // Legacy Xposed API, compile-only; LSPosed/Vector provides it at runtime.
-        maven("https://api.xposed.info/")
+        maven("https://api.xposed.info/") {
+            content { includeGroup("de.robv.android.xposed") }
+        }
     }
 }
 

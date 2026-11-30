@@ -25,7 +25,14 @@ data class InstalledApp(
     val label: String,
     val isSystem: Boolean,
     val identity: AppKey? = null,
+    val versionName: String? = null,
 )
+
+sealed interface ControlResult {
+    data class Applied(val enabled: Boolean) : ControlResult
+    data class PendingConfirmation(val generation: Long, val message: String) : ControlResult
+    data class Failed(val message: String) : ControlResult
+}
 
 data class AppSettings(
     val onboarded: Boolean = false,

@@ -4,36 +4,39 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.user4ooksk.stopcard.AppGraph
 import io.github.user4ooksk.stopcard.bridge.ModuleClient
-import io.github.user4ooksk.stopcard.data.db.PackageCount
 import io.github.user4ooksk.stopcard.data.RulesRepository
-import kotlinx.coroutines.CancellationException
 import io.github.user4ooksk.stopcard.model.AppRule
 import io.github.user4ooksk.stopcard.model.InstalledApp
 import io.github.user4ooksk.stopcard.model.RuleMode
+import io.github.user4ooksk.stopcard.model.RunningApp
+import io.github.user4ooksk.stopcard.module.ModuleProtocol.ModuleState
+import io.github.user4ooksk.stopcard.policy.AppKey
 import io.github.user4ooksk.stopcard.ui.Protection
-import io.github.user4ooksk.stopcard.ui.daysBefore
 import io.github.user4ooksk.stopcard.ui.dayStarts
+import io.github.user4ooksk.stopcard.ui.daysBefore
+import io.github.user4ooksk.stopcard.ui.stopFeedback
+import io.github.user4ooksk.stopcard.ui.synchronizationMessage
 import java.text.Collator
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class AppsViewModel(private val graph: AppGraph) : ViewModel() {
-
     enum class Filter { ALL, MANAGED, EXEMPT, CARD }
 
     data class Item(
         val app: InstalledApp,
         val rule: AppRule?,
         val isProtected: Boolean,
-        val stopsToday: Int,
         val cards: Int = 0,
         val visible: Boolean = false,
         val state: String = "managed",
@@ -42,7 +45,6 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
         val stopped: Boolean = false,
         val statusKnown: Boolean = false,
     ) {
-        /** True when the global rule applies; an ALLOW row or a system role exempts it. */
         val managed: Boolean get() = !isProtected && rule?.exempt != true
         val exempt: Boolean get() = !isProtected && rule?.exempt == true
         val canStopNow: Boolean get() = statusKnown && !isProtected && !exempt && !visible &&
@@ -56,99 +58,146 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
         val all: Map<String, Item> = emptyMap(),
         val counts: Map<Filter, Int> = emptyMap(),
         val showSystem: Boolean = false,
-        val enforcing: Boolean = false,
+        val protection: Protection = Protection.Starting,
+        val syncMessage: String? = null,
     )
 
-    val query = MutableStateFlow("")
+    data class Search(val expanded: Boolean = false, val query: String = "")
+    data class BulkSelection(val mode: RuleMode, val targets: List<Pair<String, AppKey>>, val unidentified: Int)
+    data class UndoNotice(val message: String, val batch: RulesRepository.UndoBatch)
+    data class StopResult(val packageName: String, val message: String)
+
+    val search = MutableStateFlow(Search())
     val filter = MutableStateFlow(Filter.ALL)
-    data class Notice(val message: String, val undo: RulesRepository.UndoBatch? = null)
-    val notice = MutableStateFlow<Notice?>(null)
+    val bulkSelection = MutableStateFlow<BulkSelection?>(null)
+    val undoNotice = MutableStateFlow<UndoNotice?>(null)
+    val notice = MutableStateFlow<String?>(null)
     val editing = MutableStateFlow(false)
+    val stopping = MutableStateFlow(false)
+    val stopResult = MutableStateFlow<StopResult?>(null)
+    val backgroundErrors = graph.backgroundErrors
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val countsToday = dayStarts().flatMapLatest { graph.events.countsSince(it) }
+    private data class Installed(val items: List<Item>?, val showSystem: Boolean)
+    private data class Inventory(val installed: Installed, val items: List<Item>, val all: Map<String, Item>)
+    private data class Matching(val inventory: Inventory, val filters: Map<Filter, List<Item>>)
 
-    private val base = combine(graph.apps.apps.filterNotNull(), graph.rules.rules) { apps, rules ->
-        apps to rules
-    }
-    private val extra = combine(countsToday, graph.settings.settings, graph.module.state) { counts, settings, module ->
-        Triple(counts, settings, module)
-    }
-
-    val state: StateFlow<State> = combine(
-        base,
-        extra,
-        query,
-        filter,
-    ) { (apps, rules), (counts, settings, module), query, filter ->
-        val moduleApps = (module as? ModuleClient.State.Connected)?.module?.apps.orEmpty().associateBy { it.packageName }
-        val essential = (module as? ModuleClient.State.Connected)?.module?.essentialReasons.orEmpty()
-        val all = apps.values
-            .filter { it.packageName != graph.context.packageName }
-            .filter { settings.showSystemApps || !it.isSystem || rules[it.packageName]?.exempt == true }
-            .map { app -> item(app, rules, counts, moduleApps, essential,
-                (module as? ModuleClient.State.Connected)?.module?.ready == true) }
-        val matching = if (query.isBlank()) all else {
-            val q = query.trim()
-            all.filter { it.app.label.contains(q, ignoreCase = true) || it.app.packageName.contains(q, ignoreCase = true) }
-        }
+    private val installed = combine(
+        graph.apps.apps,
+        graph.rules.rules,
+        graph.settings.settings.map { it.showSystemApps }.distinctUntilChanged(),
+    ) { apps, rules, showSystem ->
         val collator = Collator.getInstance(Locale.getDefault())
-        val enforcing = Protection.of(settings, module, graph.module.synchronization.value).isEnforcing
+        Installed(
+            apps?.values?.asSequence()
+                ?.filter { it.packageName != graph.context.packageName }
+                ?.map { app ->
+                    val rule = rules[app.packageName]?.takeIf { app.identity != null && it.identity == app.identity }
+                    Item(app, rule, isProtected = app.isSystem)
+                }
+                ?.filter { showSystem || !it.app.isSystem || it.rule?.exempt == true }
+                ?.sortedWith(compareBy<Item, String>(collator) { it.app.label }.thenBy { it.app.packageName })
+                ?.toList(),
+            showSystem,
+        )
+    }.distinctUntilChanged()
+
+    private val snapshots = graph.module.state
+        .map { (it as? ModuleClient.State.Connected)?.module }
+        .distinctUntilChanged(::sameAppStatus)
+
+    private val inventory = combine(installed, snapshots) { installed, snapshot ->
+        val rows = snapshot?.apps.orEmpty().associateBy { it.packageName }
+        val items = installed.items.orEmpty().map { item -> item.withStatus(snapshot, rows[item.app.packageName]) }
+        val (withCards, withoutCards) = items.partition { it.cards > 0 }
+        Inventory(installed, withCards + withoutCards, items.associateBy { it.app.packageName })
+    }
+
+    private val matching = combine(inventory, search.map { it.query.trim() }.distinctUntilChanged()) { inventory, query ->
+        val items = if (query.isBlank()) inventory.items else inventory.items.filter {
+            it.app.label.contains(query, ignoreCase = true) || it.app.packageName.contains(query, ignoreCase = true)
+        }
+        Matching(inventory, Filter.entries.associateWith { filter -> items.filter { it.matches(filter) } })
+    }
+
+    private val synchronization = graph.module.synchronization
+    private val protection = combine(graph.settings.settings, graph.module.state, synchronization, Protection::of)
+        .distinctUntilChanged()
+
+    val state: StateFlow<State> = combine(matching, filter, protection, synchronization) { matching, filter, protection, sync ->
         State(
-            loading = false,
-            all = all.associateBy { it.app.packageName },
-            items = matching.filter { it.matches(filter) }
-                .sortedWith(compareByDescending<Item> { it.cards > 0 }
-                    .thenBy(collator) { it.app.label }
-                    .thenBy { it.app.packageName }),
-            counts = Filter.entries.associateWith { f -> matching.count { it.matches(f) } },
-            showSystem = settings.showSystemApps,
-            enforcing = enforcing,
+            loading = matching.inventory.installed.items == null,
+            all = matching.inventory.all,
+            items = matching.filters.getValue(filter),
+            counts = matching.filters.mapValues { it.value.size },
+            showSystem = matching.inventory.installed.showSystem,
+            protection = protection,
+            syncMessage = synchronizationMessage(sync),
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), State())
 
-    fun setAllowed(packageName: String, allowed: Boolean) {
-        viewModelScope.launch { graph.rules.setAllowed(packageName, allowed) }
+    fun openSearch() { search.value = Search(expanded = true) }
+    fun closeSearch() { search.value = Search() }
+    fun updateQuery(query: String) {
+        if (search.value.expanded) search.value = Search(expanded = true, query = query)
     }
 
-    fun decide(packageNames: List<String>, mode: RuleMode) {
-        if (editing.value) return
-        editing.value = true
+    fun setAllowed(packageName: String, allowed: Boolean) {
         viewModelScope.launch {
             try {
-                val batch = graph.rules.decide(packageNames, mode)
-                notice.value = Notice(if (batch.count == 0) "没有需要修改的应用" else "已修改 ${batch.count} 个应用", batch.takeIf { it.count > 0 })
+                graph.rules.setAllowed(packageName, allowed)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                notice.value = Notice("修改失败，请重试")
+                notice.value = "修改规则失败，请重试。"
+            }
+        }
+    }
+
+    fun openBulk(items: List<Item>, mode: RuleMode) {
+        val candidates = items.filter { !it.isProtected && if (mode == RuleMode.BLOCK) !it.managed else !it.exempt }
+        val targets = candidates.mapNotNull { item -> item.app.identity?.let { item.app.packageName to it } }
+        bulkSelection.value = BulkSelection(mode, targets, candidates.size - targets.size)
+    }
+
+    fun confirmBulk() {
+        val selection = bulkSelection.value ?: return
+        if (editing.value || selection.targets.isEmpty()) return
+        bulkSelection.value = null
+        editing.value = true
+        viewModelScope.launch {
+            try {
+                val result = graph.rules.decideSnapshot(selection.targets, selection.mode)
+                val message = if (result.changed == 0) "没有需要修改的应用。" else "已保存 ${result.changed} 个应用的本地规则。"
+                val skipped = if (result.skipped > 0) "已跳过 ${result.skipped} 个卸载或安装身份变化的应用。" else ""
+                val feedback = "$message$skipped"
+                if (result.changed > 0) undoNotice.value = UndoNotice(feedback, result.batch)
+                else notice.value = feedback
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                notice.value = "修改失败，请重试。"
             } finally {
                 editing.value = false
             }
         }
     }
 
-    fun dismissNotice(value: Notice) {
-        if (notice.value === value) notice.value = null
-    }
-
-    fun undo(value: Notice) {
-        val batch = value.undo ?: return
-        if (editing.value) return
+    fun undo(value: UndoNotice) {
+        if (editing.value || undoNotice.value !== value) return
         editing.value = true
-        dismissNotice(value)
         viewModelScope.launch {
             try {
-                val count = graph.rules.undo(batch)
-                notice.value = Notice(when (count) {
-                    batch.count -> "已撤销 ${count} 个应用的修改"
-                    0 -> "设置已变化，无可撤销的修改"
-                    else -> "已撤销 ${count} 个应用，其余设置已变化"
-                })
+                val count = graph.rules.undo(value.batch)
+                undoNotice.value = null
+                notice.value = when (count) {
+                    value.batch.count -> "已撤销 $count 个应用的修改。"
+                    0 -> "规则已变化，无可撤销的修改。"
+                    else -> "已撤销 $count 个应用，其余规则已变化。"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                notice.value = Notice("撤销失败，请重试", batch)
+                notice.value = "撤销失败，请重试。"
             } finally {
                 editing.value = false
             }
@@ -156,41 +205,50 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     fun setShowSystem(show: Boolean) {
-        viewModelScope.launch { graph.settings.update { it.copy(showSystemApps = show) } }
-    }
-
-    fun stopNow(packageName: String) {
         viewModelScope.launch {
-            val ok = graph.stopNow(listOf(packageName))
-            notice.value = Notice(if (ok) "已发送停止请求" else "当前模式或应用状态不允许停止")
+            try {
+                graph.settings.update { it.copy(showSystemApps = show) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                notice.value = "无法保存显示设置，请重试。"
+            }
         }
     }
 
-    fun history(packageName: String) = graph.events.forPackage(packageName, HISTORY_LIMIT)
+    fun stopNow(packageName: String) {
+        if (stopping.value) return
+        stopping.value = true
+        stopResult.value = null
+        viewModelScope.launch {
+            try {
+                val targets = listOf(packageName)
+                stopResult.value = StopResult(packageName, graph.stopNow(targets).stopFeedback(targets))
+            } finally {
+                stopping.value = false
+            }
+        }
+    }
 
-    fun weekStart(): Long = daysBefore(System.currentTimeMillis(), 6)
+    fun history(packageName: String) = graph.events.forPackage(packageName, 5)
 
-    private fun item(
-        app: InstalledApp,
-        rules: Map<String, AppRule>,
-        counts: Map<String, PackageCount>,
-        moduleApps: Map<String, io.github.user4ooksk.stopcard.model.RunningApp>,
-        essential: Map<String, Set<String>>,
-        statusKnown: Boolean,
-    ): Item {
-        val module = moduleApps[app.packageName]
-        return Item(
-            app = app,
-            rule = rules[app.packageName]?.takeIf { it.identity == app.identity && app.identity != null },
-            isProtected = app.isSystem || essential[app.packageName]?.isNotEmpty() == true,
-            stopsToday = counts[app.packageName]?.count ?: 0,
-            cards = module?.cards ?: 0,
-            visible = module?.visible ?: false,
-            state = module?.state ?: "managed",
-            reasons = essential[app.packageName].orEmpty() + if (app.isSystem) setOf("system_package") else emptySet(),
-            running = module?.running == true,
-            stopped = module?.stopped == true,
-            statusKnown = statusKnown,
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun stopCount(packageName: String, daysAgo: Int) = dayStarts().flatMapLatest { today ->
+        val since = daysBefore(today, daysAgo)
+        graph.events.observeStopCountForPackage(packageName, since)
+    }
+
+    private fun Item.withStatus(snapshot: ModuleState?, row: RunningApp?): Item {
+        val essential = snapshot?.essentialReasons?.get(app.packageName).orEmpty()
+        return copy(
+            isProtected = app.isSystem || row?.state == "essential" || essential.isNotEmpty(),
+            cards = row?.cards ?: 0,
+            visible = row?.visible == true,
+            state = row?.state ?: "managed",
+            reasons = if (app.isSystem) essential + "system_package" else essential,
+            running = row?.running == true,
+            stopped = row?.stopped == true,
+            statusKnown = snapshot.isAppStatusKnown(row),
         )
     }
 
@@ -200,8 +258,20 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
         Filter.EXEMPT -> exempt
         Filter.CARD -> cards > 0 || visible
     }
+}
 
-    private companion object {
-        const val HISTORY_LIMIT = 200
+/** Heartbeats and countdown ticks don't change the facts shown in the app list. */
+private fun sameAppStatus(previous: ModuleState?, current: ModuleState?): Boolean {
+    if (previous == null || current == null) return previous == current
+    if (previous.ready != current.ready || previous.runningSampleOk != current.runningSampleOk ||
+        previous.appsComplete != current.appsComplete || previous.essentialComplete != current.essentialComplete ||
+        previous.stateTruncated != current.stateTruncated || previous.essentialReasons != current.essentialReasons ||
+        previous.apps.size != current.apps.size
+    ) return false
+    return previous.apps.indices.all { index ->
+        val before = previous.apps[index]
+        val after = current.apps[index]
+        before.packageName == after.packageName && before.cards == after.cards && before.visible == after.visible &&
+            before.state == after.state && before.running == after.running && before.stopped == after.stopped
     }
 }

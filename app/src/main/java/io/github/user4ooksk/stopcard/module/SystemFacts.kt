@@ -40,6 +40,9 @@ class SystemFacts(private val context: Context) {
         val packages = pm.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_PROVIDERS)
         check(packages.isNotEmpty()) { "Empty package inventory" }
         val apps = packages.mapNotNull { pkg -> identity(pkg)?.let { pkg.packageName to it } }.toMap()
+        // Preserve UID membership even when the member's signer or installation cannot be resolved.
+        val groups = packages.mapNotNull { pkg -> pkg.applicationInfo?.uid?.takeIf { it in 0 until 100_000 }
+            ?.let { it to pkg.packageName } }.groupBy({ it.first }, { it.second }).mapValues { it.value.toSet() }
         val reasons = HashMap<String, MutableSet<String>>()
         fun protect(pkg: String?, reason: String) {
             if (!pkg.isNullOrBlank()) reasons.getOrPut(pkg) { HashSet() } += reason
@@ -109,7 +112,7 @@ class SystemFacts(private val context: Context) {
         @Suppress("DEPRECATION")
         val homeUids = pm.queryIntentActivities(home, PackageManager.MATCH_ALL)
             .mapNotNull { result -> apps[result.activityInfo?.packageName]?.uid }.toSet() + homes
-        return SystemFactSnapshot(apps, apps.values.groupBy { it.uid }.mapValues { (_, group) -> group.mapTo(HashSet()) { it.packageName } },
+        return SystemFactSnapshot(apps, groups,
             reasons.mapValues { it.value.toSet() }, authorities, homes, apps["com.android.systemui"]?.uid ?: -1, homeUids)
     }
 
@@ -139,6 +142,8 @@ class SystemFacts(private val context: Context) {
         catch (_: PackageManager.NameNotFoundException) { return null }
         return identity(info)
     }
+
+    fun currentGroup(uid: Int): Set<String>? = pm.getPackagesForUid(uid)?.toSet()
 
     fun identity(pkg: PackageInfo): AppKey? {
         val app = pkg.applicationInfo ?: return null

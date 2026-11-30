@@ -18,10 +18,12 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,11 +31,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.user4ooksk.stopcard.R
 import io.github.user4ooksk.stopcard.ui.activity.ActivityScreen
 import io.github.user4ooksk.stopcard.ui.apps.AppsScreen
 import io.github.user4ooksk.stopcard.ui.home.HomeScreen
 import io.github.user4ooksk.stopcard.ui.settings.SettingsScreen
+import io.github.user4ooksk.stopcard.ui.settings.SettingsPage
 
 enum class Tab(@StringRes val label: Int, val selectedIcon: ImageVector, val icon: ImageVector) {
     HOME(R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home),
@@ -48,7 +52,9 @@ fun MainScreen(
     darkTheme: Boolean,
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
-    var settingsPage by rememberSaveable { mutableStateOf("设置") }
+    var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.MAIN) }
+    val controlResult by main.controlResult.collectAsStateWithLifecycle()
+    val historyResult by main.historyResult.collectAsStateWithLifecycle()
 
     BackHandler(enabled = tab != Tab.HOME) { tab = Tab.HOME }
 
@@ -60,7 +66,7 @@ fun MainScreen(
                     NavigationBarItem(
                         selected = tab == item,
                         onClick = {
-                            if (item == Tab.SETTINGS && tab != Tab.SETTINGS) settingsPage = "设置"
+                            if (item == Tab.SETTINGS && tab != Tab.SETTINGS) settingsPage = SettingsPage.MAIN
                             tab = item
                         },
                         icon = { Icon(if (tab == item) item.selectedIcon else item.icon, contentDescription = null) },
@@ -80,12 +86,29 @@ fun MainScreen(
                     main = main,
                     contentPadding = padding,
                     onOpenActivity = { tab = Tab.ACTIVITY },
-                    onOpenRecovery = { settingsPage = "故障恢复"; tab = Tab.SETTINGS },
+                    onOpenRecovery = {
+                        settingsPage = SettingsPage.RECOVERY
+                        tab = Tab.SETTINGS
+                    },
                 )
                 Tab.APPS -> AppsScreen(contentPadding = padding)
-                Tab.ACTIVITY -> ActivityScreen(contentPadding = padding, darkTheme = darkTheme)
-                Tab.SETTINGS -> SettingsScreen(contentPadding = padding, initialPage = settingsPage, onPageChange = { settingsPage = it })
+                Tab.ACTIVITY -> ActivityScreen(main = main, contentPadding = padding, darkTheme = darkTheme)
+                Tab.SETTINGS -> SettingsScreen(main = main, contentPadding = padding, page = settingsPage, onPageChange = { settingsPage = it })
             }
         }
+    }
+
+    val control = controlResult
+    val message = control?.feedback() ?: historyResult
+    if (message != null) {
+        val close: () -> Unit = {
+            if (control != null) main.controlResult.value = null else main.historyResult.value = null
+        }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text(if (control != null) "卡片规则" else "清除记录结果") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = close) { Text("关闭") } },
+        )
     }
 }

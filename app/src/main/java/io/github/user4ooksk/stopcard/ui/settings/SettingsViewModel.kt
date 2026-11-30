@@ -6,92 +6,129 @@ import io.github.user4ooksk.stopcard.AppGraph
 import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.bridge.RecoveryInstaller
 import io.github.user4ooksk.stopcard.model.AppSettings
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
+import io.github.user4ooksk.stopcard.model.ControlResult
+import io.github.user4ooksk.stopcard.ui.feedback
+import io.github.user4ooksk.stopcard.ui.moduleProblem
+import io.github.user4ooksk.stopcard.ui.synchronizationMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
-    val settings: StateFlow<AppSettings?> = graph.settings.settings
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-
-    val module: StateFlow<ModuleClient.State> = graph.module.state
+    val module = graph.module.state
     val synchronization = graph.module.synchronization
+    val backgroundErrors = graph.backgroundErrors
     val maintenance = MutableStateFlow<String?>(null)
-    val busy = MutableStateFlow(false)
+    val recoveryAction = MutableStateFlow<RecoveryAction?>(null)
+    val diagnostics = MutableStateFlow<String?>(null)
+    val readingDiagnostics = MutableStateFlow(false)
 
     fun update(transform: (AppSettings) -> AppSettings) {
-        viewModelScope.launch { graph.settings.update(transform) }
-    }
-
-    fun setProtectionEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            val emergency = (graph.module.state.value as? ModuleClient.State.Connected)?.module?.emergencyDisabled == true
-            if (enabled && emergency) {
-                maintenance.value = "当前处于锁定暂停状态，请在“故障恢复”中解除锁定。"
-                return@launch
-            }
-            if (!graph.setProtectionEnabled(enabled)) maintenance.value = "暂停或恢复请求未写入，请检查 Root 授权"
-        }
+        changeSettings("保存设置失败") { graph.settings.update(transform) }
     }
 
     fun setObserveOnly(observeOnly: Boolean) {
+        update { it.copy(observeOnly = observeOnly) }
+    }
+
+    fun diagnostics() {
+        if (readingDiagnostics.value) return
+        readingDiagnostics.value = true
         viewModelScope.launch {
-            graph.settings.update { it.copy(observeOnly = observeOnly) }
-            graph.module.refresh()
+            try {
+                diagnostics.value = graph.module.diagnostics()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                maintenance.value = failure("读取完整诊断失败", e)
+            } finally {
+                readingDiagnostics.value = false
+            }
         }
     }
 
-    fun reloadConfiguration() {
+    fun recovery(action: RecoveryAction) {
+        if (recoveryAction.value != null) return
+        recoveryAction.value = action
         viewModelScope.launch {
-            maintenance.value = runCatching { graph.sync.reload(); "已重新载入系统配置" }
-                .getOrElse { it.message ?: "读取系统配置失败" }
+            try {
+                maintenance.value = performRecovery(action)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                maintenance.value = failure("${action.title}失败", e)
+            } finally {
+                recoveryAction.value = null
+            }
         }
     }
 
-    fun diagnostics(onResult: (String) -> Unit) {
-        viewModelScope.launch {
-            onResult(graph.module.diagnostics())
+    private suspend fun performRecovery(action: RecoveryAction): String {
+        graph.module.refresh(forceRoot = true)
+        if (graph.apps.userId != 0) return "${action.title}失败：请在主用户空间打开 Stop Card。"
+        if (!graph.module.rootAvailable.value) {
+            val reason = (module.value as? ModuleClient.State.Failed)?.let { moduleProblem(it.reason) }
+            return "${action.title}失败：${reason ?: "请授予 Stop Card Root 权限。"}"
+        }
+        val installer = RecoveryInstaller(graph.context)
+        return when (action) {
+            RecoveryAction.INSTALL -> if (installer.install()) {
+                "恢复辅助已安装，请重启手机。"
+            } else {
+                "无法安装或校验恢复辅助。请检查 Root 授权与模块管理器。"
+            }
+            RecoveryAction.LOCK -> if (installer.disable()) {
+                graph.module.refresh()
+                val locked = (module.value as? ModuleClient.State.Connected)?.module?.emergencyDisabled == true
+                if (locked) "模块已确认锁定暂停。" else "锁定暂停标记已写入，等待模块确认。"
+            } else {
+                "锁定暂停失败：无法写入紧急停用标记。请检查 Root 授权和诊断。"
+            }
+            RecoveryAction.UNLOCK -> unlock(installer)
+            RecoveryAction.RELOAD -> {
+                graph.sync.reload()
+                synchronizationMessage(synchronization.value)?.let { "系统配置已读入。\n$it" } ?: "已重新载入系统配置。"
+            }
         }
     }
 
-    fun clearHistory() {
-        viewModelScope.launch {
-            graph.events.clear()
-            maintenance.value = if (graph.module.clearModuleLog()) "本地记录已清除，模块记录等待清除。" else "本地记录已清除，模块记录清除失败。"
+    private suspend fun unlock(installer: RecoveryInstaller): String {
+        val current = module.value
+        if (current !is ModuleClient.State.Connected) {
+            val reason = (current as? ModuleClient.State.Failed)?.let { moduleProblem(it.reason) }
+            return "解除锁定失败：${reason ?: "等待模块心跳。"}"
         }
-    }
-
-    fun recovery(action: String) {
-        if (busy.value) return
-        viewModelScope.launch {
-            busy.value = true
-            maintenance.value = runCatching {
-                val installer = RecoveryInstaller(graph.context)
-                val ok = when (action) {
-                    "install" -> installer.install()
-                    "disable" -> installer.disable()
-                    "rearm" -> {
-                        graph.settings.update { it.copy(observeOnly = true, protectionEnabled = false) }
-                        installer.rearm()
-                    }
-                    else -> false
-                }
-                if (ok) when (action) {
-                    "install" -> "恢复辅助已安装，请重启手机。"
-                    "disable" -> "已写入锁定暂停请求，请检查首页状态。"
-                    else -> "已提交解除请求，保持暂停和观察模式。请检查诊断。"
-                } else "操作未完成，请检查 Root 权限和诊断。"
-            }.getOrElse { it.message ?: "恢复操作失败" }
-            busy.value = false
-            graph.module.refresh()
+        if (!current.module.emergencyDisabled) return "模块当前未报告锁定暂停。"
+        val pause = graph.setProtectionEnabled(false)
+        if (pause !is ControlResult.Applied) return "解除锁定前需要暂停卡片规则。\n${pause.feedback()}"
+        graph.settings.update { it.copy(observeOnly = true) }
+        val unlocked = installer.rearm()
+        graph.module.refresh()
+        return if (unlocked) {
+            "模块已解除锁定。卡片规则保持暂停，已选择观察模式。"
+        } else {
+            "模块未确认解除锁定。请确认心跳正常后重试。"
         }
     }
 
     fun resetExceptions() {
-        viewModelScope.launch {
+        changeSettings("清除例外失败") {
             graph.rules.clearExceptions()
+            maintenance.value = "已清除本地例外，等待模块确认配置。"
         }
     }
+
+    private fun changeSettings(action: String, change: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                change()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                maintenance.value = failure(action, e)
+            }
+        }
+    }
+
+    private fun failure(action: String, error: Exception): String = error.message?.let { "$action：$it" } ?: action
 }

@@ -4,6 +4,7 @@ import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.model.AppSettings
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -34,5 +35,28 @@ class ProtectionTest {
                 pending,
             ),
         )
+    }
+
+    @Test fun `connection failure keeps its structured reason`() {
+        val reason = ModuleClient.FailureReason.STATE_MISSING
+        val failed = ModuleClient.State.Failed(reason, "diagnostic", last = core)
+        assertEquals(Protection.Failed(reason), Protection.of(settings, failed))
+        assertEquals(Protection.RootMissing, Protection.of(settings, ModuleClient.State.NoRoot))
+    }
+
+    @Test fun `pending or failed synchronization withholds enforcement`() {
+        val module = ModuleClient.State.Connected(core)
+        val pending = ModuleClient.Synchronization(pending = true, generation = 9)
+        assertEquals(Protection.Pending, Protection.of(settings, module, pending))
+        assertEquals(Protection.Pending, Protection.of(settings.copy(observeOnly = true), module))
+
+        val failed = pending.copy(error = "test failure")
+        val reload = failed.copy(reloadRequired = true)
+        val pausedModule = ModuleClient.State.Connected(core.copy(paused = true))
+        for (sync in listOf(failed, reload)) {
+            val protection = Protection.of(settings, pausedModule, sync)
+            assertTrue(protection is Protection.Degraded)
+            assertFalse(protection.isEnforcing)
+        }
     }
 }

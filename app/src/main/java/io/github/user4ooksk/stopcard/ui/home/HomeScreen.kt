@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.Card
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,8 +39,10 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,8 +51,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.user4ooksk.stopcard.AppGraph.BackgroundOperation
 import io.github.user4ooksk.stopcard.R
-import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.ui.MainViewModel
 import io.github.user4ooksk.stopcard.ui.components.AppIcon
 import io.github.user4ooksk.stopcard.ui.components.GroupCard
@@ -72,6 +75,10 @@ fun HomeScreen(
     val viewModel = graphViewModel { HomeViewModel(it) }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val protection by main.protection.collectAsStateWithLifecycle()
+    val controlBusy by main.controlBusy.collectAsStateWithLifecycle()
+    val stopping by viewModel.stopping.collectAsStateWithLifecycle()
+    val stopResult by viewModel.stopResult.collectAsStateWithLifecycle()
+    val backgroundErrors by main.backgroundErrors.collectAsStateWithLifecycle()
 
     val statusBar = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     LazyColumn(
@@ -99,24 +106,17 @@ fun HomeScreen(
                 onResume = { main.setProtectionEnabled(true) },
                 onRetry = main::refresh,
                 onOpenRecovery = onOpenRecovery,
+                controlBusy = controlBusy,
             )
+            if (controlBusy) Text("正在提交暂停或恢复操作…", Modifier.padding(8.dp))
         }
-        item(key = "capability") {
-            val module = state.module
-            if (module is ModuleClient.State.Connected) {
-                val missing = buildList {
-                    if (module.module.notificationControl != "installed") add("通知入队拦截")
-                    if (module.module.wakeControl != "installed") add("后台入口拦截")
-                }
-                if (missing.isNotEmpty()) {
-                    Text(
-                        "部分功能不可用。请在设置中查看诊断。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                }
-            }
+        if (state.limitedCapabilities) item(key = "capability") {
+            Text(
+                "部分功能不可用。请在设置中查看诊断。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
         item(key = "stats") {
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -125,33 +125,38 @@ fun HomeScreen(
                 StatTile(state.stopped, "已停止", Modifier.weight(1f).fillMaxHeight())
             }
         }
+        if (state.partialData) item(key = "partial-data") {
+            Text(
+                stringResource(R.string.home_partial_state),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
         if (protection.isActive || state.running.isNotEmpty()) {
             item(key = "running-header") {
                 SectionHeader(
                     stringResource(R.string.home_running),
                     action = if (protection.isEnforcing && state.running.any { it.canStop }) stringResource(R.string.action_stop_all) else null,
+                    actionEnabled = !stopping && !controlBusy,
                     onAction = viewModel::stopAll,
                 )
+                if (stopping) Text("正在等待停止回执…", Modifier.padding(horizontal = 8.dp))
             }
             item(key = "running") {
                 GroupCard(Modifier.animateContentSize()) {
                     if (state.running.isEmpty()) {
-                        EmptyRow(stringResource(R.string.home_running_empty))
+                        EmptyRow(stringResource(if (state.partialData) R.string.home_running_unknown else R.string.home_running_empty))
                     } else {
-                        val now by produceState(SystemClock.elapsedRealtime()) {
-                            while (true) {
-                                delay(1_000)
-                                value = SystemClock.elapsedRealtime()
-                            }
-                        }
                         state.running.forEachIndexed { index, running ->
                             if (index > 0) GroupDivider()
-                            RunningRow(
-                                running = running,
-                                now = now,
-                                enforcing = protection.isEnforcing,
-                                onStop = { viewModel.stopNow(running.packageName) },
-                            )
+                            key(running.packageName) {
+                                RunningRow(
+                                    running = running,
+                                    canStop = protection.isEnforcing && !stopping && !controlBusy,
+                                    onStop = { viewModel.stopNow(running.packageName) },
+                                )
+                            }
                         }
                     }
                 }
@@ -163,6 +168,9 @@ fun HomeScreen(
                 action = if (state.recent.isNotEmpty()) stringResource(R.string.action_see_all) else null,
                 onAction = onOpenActivity,
             )
+            if (BackgroundOperation.HISTORY in backgroundErrors) {
+                Text("最近记录可能不完整，正在等待同步。", Modifier.padding(horizontal = 8.dp))
+            }
         }
         item(key = "recent") {
             GroupCard(Modifier.animateContentSize()) {
@@ -195,6 +203,15 @@ fun HomeScreen(
             }
         }
     }
+    stopResult?.let { message ->
+        val close = { viewModel.stopResult.value = null }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text("停止结果") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = close) { Text("关闭") } },
+        )
+    }
 }
 
 @Composable
@@ -225,17 +242,7 @@ private fun StatTile(value: Int, label: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun RunningRow(running: HomeViewModel.Running, now: Long, enforcing: Boolean, onStop: () -> Unit) {
-    val status = when {
-        running.inUse -> stringResource(R.string.running_in_use)
-        running.stopsAt != null && running.stopsAt > now -> stringResource(R.string.running_stops_in, countdownLabel(running.stopsAt - now))
-        running.stopsAt != null -> stringResource(R.string.running_stopping)
-        running.cards > 0 -> "有 ${running.cards} 张卡"
-        running.state == "operation" -> "临时运行"
-        running.state == "opening" -> "正在打开"
-        running.state == "uncertain" -> "状态待确认"
-        else -> stringResource(R.string.running_background)
-    }
+private fun RunningRow(running: HomeViewModel.Running, canStop: Boolean, onStop: () -> Unit) {
     ListItem(
         colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
         leadingContent = { AppIcon(running.packageName, size = 40.dp) },
@@ -243,14 +250,37 @@ private fun RunningRow(running: HomeViewModel.Running, now: Long, enforcing: Boo
             Text(running.app?.label ?: running.packageName, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         supportingContent = {
+            val status = when {
+                running.inUse -> stringResource(R.string.running_in_use)
+                running.stopsAt != null -> key(running.stopsAt) { countdownStatus(running.stopsAt) }
+                running.cards > 0 -> "有 ${running.cards} 张卡"
+                running.state == "operation" -> "临时运行"
+                running.state == "opening" -> "正在打开"
+                running.state == "uncertain" -> "状态待确认"
+                else -> stringResource(R.string.running_background)
+            }
             Text(status, color = if (running.inUse) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary)
         },
         trailingContent = {
-            IconButton(onClick = onStop, enabled = enforcing && running.canStop) {
+            IconButton(onClick = onStop, enabled = canStop && running.canStop) {
                 Icon(Icons.Rounded.Block, contentDescription = stringResource(R.string.action_stop_now))
             }
         },
     )
+}
+
+@Composable
+private fun countdownStatus(deadline: Long): String {
+    val remaining by produceState(deadline - SystemClock.elapsedRealtime(), deadline) {
+        while (true) {
+            val millis = deadline - SystemClock.elapsedRealtime()
+            value = millis
+            if (millis <= 0) break
+            delay((millis - 1) % 1_000 + 1)
+        }
+    }
+    return if (remaining > 0) stringResource(R.string.running_stops_in, countdownLabel(remaining))
+    else stringResource(R.string.running_stopping)
 }
 
 @Composable

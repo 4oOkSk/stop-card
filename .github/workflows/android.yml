@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    name: Unsigned CI verification
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -25,15 +26,38 @@ jobs:
       - name: Install Android 17 platform
         run: |
           sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
-          ln -sfn "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
+          [ -e "$ANDROID_HOME/platforms/android-37" ] || ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
 
-      - name: Test and build
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :testbed:assembleDebug
+      - name: Run debug unit tests with zero skips
+        run: |
+          command -v flock
+          ./gradlew :app:testDebugUnitTest
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          reports = sorted(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+          suites = [ElementTree.parse(report).getroot() for report in reports]
+          if not any(int(suite.attrib["tests"]) for suite in suites):
+              raise SystemExit("No debug unit test results found")
+          skipped = [suite.attrib["name"] for suite in suites if int(suite.attrib["skipped"]) != 0]
+          if skipped:
+              raise SystemExit("Skipped debug unit tests in: " + ", ".join(skipped))
+          PY
+
+      - name: Build and verify debug and unsigned release APKs
+        run: ./gradlew :app:verifyDebugApk :app:verifyReleaseApk :testbed:assembleDebug -Pstopcard.allowUnsignedRelease=true
 
       - uses: actions/upload-artifact@v7
         with:
-          name: test-apks
+          name: debug-test-apks
+          if-no-files-found: error
           path: |
-            app/build/outputs/apk/release/*.apk
             app/build/outputs/apk/debug/*.apk
             testbed/build/outputs/apk/*/debug/*.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-release-verification-apk
+          if-no-files-found: error
+          path: app/build/outputs/apk/release/*.apk
