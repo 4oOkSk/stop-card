@@ -52,7 +52,7 @@ val releaseSigning = try {
 }
 
 val allowUnsignedRelease = providers.gradleProperty("stopcard.allowUnsignedRelease").orNull == "true"
-val appVersionName = "0.4.5"
+val appVersionName = "0.4.6"
 
 base {
     archivesName = "stop-card-$appVersionName"
@@ -68,7 +68,7 @@ android {
         // Built against the Android 17 platform (API 37.0) from the SDK canary channel.
         // The first device target is Android 17; targetSdk stays 36 until behavior changes are checked.
         targetSdk = 36
-        versionCode = 17
+        versionCode = 18
         versionName = appVersionName
     }
 

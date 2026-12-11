@@ -56,7 +56,11 @@ class ModuleProtocolTest {
         val oldDocument = JSONObject(config.toJson())
             .put("exceptions", org.json.JSONArray(listOf(key.packageName)))
             .put("essential", org.json.JSONArray(listOf("android")))
+        oldDocument.remove("stopIdleBackground")
         assertEquals(config, ModuleProtocol.Config.fromJson(oldDocument.toString()))
+        assertTrue(ModuleProtocol.Config.fromJson(oldDocument.toString())!!.stopIdleBackground)
+        assertEquals(false, ModuleProtocol.Config.fromJson(config.copy(stopIdleBackground = false).toJson())!!.stopIdleBackground)
+        assertNull(ModuleProtocol.Config.fromJson(JSONObject(config.toJson()).put("stopIdleBackground", "yes").toString()))
         assertTrue(!JSONObject(config.toJson()).has("exceptions"))
         assertTrue(!JSONObject(config.toJson()).has("essential"))
     }

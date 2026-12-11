@@ -28,6 +28,7 @@ internal class BackgroundComponentHooks(
     @Volatile var nms: Any? = null
     @Volatile var providers = emptyMap<String, Triple<String, Int, String>>()
     private val notificationIntents = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var activeNotifications: Set<String>? = null
     private var lastNotificationScanAt = -5_000L
 
     fun install() {
@@ -117,7 +118,8 @@ internal class BackgroundComponentHooks(
                 context.source == "com.android.systemui" && trustedSystemUi(context.uid, context.pid) ->
                     action == android.service.quicksettings.TileService.ACTION_QS_TILE && permission == android.Manifest.permission.BIND_QUICK_SETTINGS_TILE
                 context.source == "android" && context.uid == 1000 && context.pid == android.os.Process.myPid() ->
-                    permission == android.Manifest.permission.BIND_VPN_SERVICE
+                    permission == android.Manifest.permission.BIND_VPN_SERVICE ||
+                        action == "android.content.SyncAdapter"
                 else -> false
             }
             val decision = if (systemBinding) sink.entry(0, target, context.uid, context.source, systemEntry = SystemEntry.BINDING)
@@ -191,8 +193,9 @@ internal class BackgroundComponentHooks(
                 // Report the same not-shown outcome used by the native UPDATE_ONLY path.
                 reflection.call(p.thisObject, "maybeReportForegroundServiceUpdate", record, false)
                 p.result = false
-            } else if (notificationIntents.size < 8192) {
-                runCatching { recordNotificationSbn(sbn, notificationIntents) }
+            } else {
+                if (user == 0) sink.notificationPosted(pkg)
+                if (notificationIntents.size < 8192) runCatching { recordNotificationSbn(sbn, notificationIntents) }
             }
         })
     }
@@ -451,26 +454,37 @@ internal class BackgroundComponentHooks(
         notification.actions.orEmpty().forEach { addIntent(it.actionIntent) }
     }
 
-    fun refreshNotificationIntents() {
+    fun activeNotificationPackages(): Set<String>? = activeNotifications
+
+    fun refreshNotificationIntents(force: Boolean = false) {
         val service = nms ?: return
         val now = android.os.SystemClock.elapsedRealtime()
-        if (reflection.capabilities["notification_open"]?.status == "installed" && now - lastNotificationScanAt in 0 until 2_500) return
+        if (!force && reflection.capabilities["notification_open"]?.status == "installed" && now - lastNotificationScanAt in 0 until 2_500) return
         lastNotificationScanAt = now
         runCatching {
             val lock = reflection.field(service, "mNotificationLock")!!
-            val scanned = synchronized(lock) {
+            val intents = HashSet<String>()
+            val packages = HashSet<String>()
+            synchronized(lock) {
                 val list = reflection.field(service, "mNotificationList") as List<*>
                 require(list.size <= 4096)
-                buildSet {
-                    for (record in list.filterNotNull()) {
-                        reflection.call(record, "getSbn")?.let { recordNotificationSbn(it, this) }
-                    }
+                for (record in list.filterNotNull()) {
+                    val sbn = reflection.call(record, "getSbn") ?: continue
+                    recordNotificationSbn(sbn, intents)
+                    val pkg = reflection.call(sbn, "getPackageName") as? String
+                    val uid = reflection.call(sbn, "getUid") as? Int ?: -1
+                    if (!pkg.isNullOrBlank() && uid / 100_000 == 0) packages += pkg
                 }
             }
-            notificationIntents.retainAll(scanned)
-            notificationIntents.addAll(scanned)
+            notificationIntents.retainAll(intents)
+            notificationIntents.addAll(intents)
+            activeNotifications = packages
             reflection.capabilities["notification_open"] = HookCapability("installed", detail = "SystemUI process and posted notification content/action PendingIntent identity")
-        }.onFailure { notificationIntents.clear(); reflection.unavailable("notification_open", it) }
+        }.onFailure {
+            notificationIntents.clear()
+            activeNotifications = null
+            reflection.unavailable("notification_open", it)
+        }
     }
 
     private companion object {

@@ -71,7 +71,13 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
         val cards = world?.tasks.orEmpty().filter { it.key.userId == 0 }
         val apps = views.filter {
             it.running || it.state !in setOf("managed", "essential", "exception") || it.cards > 0 || it.flows > 0 || it.visible
-        }.sortedBy { if (it.state == "essential") 1 else 0 }
+        }.sortedBy {
+            when {
+                it.running -> 0
+                it.state != "essential" -> 1
+                else -> 2
+            }
+        }
         val roles = facts?.essential.orEmpty().filterValues { it != setOf("system_package") }.toSortedMap()
         val state = ModuleProtocol.ModuleState(
             versionCode = BuildConfig.VERSION_CODE,

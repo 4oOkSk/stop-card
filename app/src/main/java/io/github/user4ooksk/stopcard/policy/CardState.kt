@@ -4,6 +4,7 @@ internal class CardState(val app: AppKey) {
     val activated = HashSet<TaskKey>()
     var cards = emptySet<TaskKey>()
     var candidates = emptySet<TaskKey>()
+    var activeCandidates = emptySet<TaskKey>()
     var visible = false
     var closing = false
     var initialClose = false
@@ -12,6 +13,9 @@ internal class CardState(val app: AppKey) {
     var due: Long? = null
     var stopped = false
     var running = false
+    var idleCached = false
+    var idleSince: Long? = null
+    var hasNotification = false
     var observation: Long? = null
     var openedUntil = 0L
     var widgetUntil = 0L
@@ -29,6 +33,7 @@ internal class CardState(val app: AppKey) {
         val wasActivated = activated.remove(task)
         cards = cards - task
         candidates = candidates - task
+        activeCandidates = activeCandidates - task
         uncertainTasks -= task
         if (!userClosed) return false
         if (!ready) initialClose = true

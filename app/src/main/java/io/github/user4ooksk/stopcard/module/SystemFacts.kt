@@ -28,6 +28,7 @@ data class SystemFactSnapshot(
     val launcherUids: Set<Int>,
     val systemUiUid: Int,
     val homeUids: Set<Int>,
+    val stoppedPackages: Set<String> = emptySet(),
 )
 
 /** Worker-only reads. Failure is unknown; callers retain previous facts and suspend enforcement. */
@@ -112,8 +113,12 @@ class SystemFacts(private val context: Context) {
         @Suppress("DEPRECATION")
         val homeUids = pm.queryIntentActivities(home, PackageManager.MATCH_ALL)
             .mapNotNull { result -> apps[result.activityInfo?.packageName]?.uid }.toSet() + homes
+        val stoppedPackages = packages.mapNotNull { pkg ->
+            val flags = pkg.applicationInfo?.flags ?: 0
+            pkg.packageName.takeIf { pkg.packageName in apps && (flags and ApplicationInfo.FLAG_STOPPED) != 0 }
+        }.toSet()
         return SystemFactSnapshot(apps, groups,
-            reasons.mapValues { it.value.toSet() }, authorities, homes, apps["com.android.systemui"]?.uid ?: -1, homeUids)
+            reasons.mapValues { it.value.toSet() }, authorities, homes, apps["com.android.systemui"]?.uid ?: -1, homeUids, stoppedPackages)
     }
 
     private fun activeVpnPackage(manager: VpnManager): String? {

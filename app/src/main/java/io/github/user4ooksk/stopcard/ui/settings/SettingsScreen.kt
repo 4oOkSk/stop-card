@@ -113,6 +113,10 @@ private fun SettingsList(
                 GroupDivider()
                 SettingSwitch("观察模式", stringResource(R.string.observe_mode_explanation), current.observeOnly, onChange = viewModel::setObserveOnly)
                 GroupDivider()
+                SettingSwitch("自动停止无卡闲置后台", "无卡应用转为后台闲置且无未读通知时，延迟复核后自动停止；不打断前台服务、快捷开关与同步。", current.stopIdleBackground) { on ->
+                    viewModel.update { it.copy(stopIdleBackground = on) }
+                }
+                GroupDivider()
                 SettingSwitch("减少有卡应用回收", "优先保留最近使用的有卡应用，内存紧张时自动减弱。", current.extraKeepAlive) { on ->
                     viewModel.update { it.copy(extraKeepAlive = on) }
                 }

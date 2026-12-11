@@ -81,6 +81,7 @@ class ConfigSync(
             reviewMs = local.reviewMs,
             recentVisibleMs = local.recentVisibleSeconds * 1_000L,
             extraKeepAlive = local.extraKeepAlive,
+            stopIdleBackground = local.stopIdleBackground,
             userId = apps.userId,
             selfPackage = selfPackage,
             exceptionIdentities = exemptions.mapNotNullTo(HashSet()) { it.identity },
@@ -136,6 +137,7 @@ class ConfigSync(
                             reviewMs = config.reviewMs,
                             recentVisibleSeconds = (config.recentVisibleMs / 1000).toInt(),
                             extraKeepAlive = config.extraKeepAlive,
+                            stopIdleBackground = config.stopIdleBackground,
                         )
                     }
                 },

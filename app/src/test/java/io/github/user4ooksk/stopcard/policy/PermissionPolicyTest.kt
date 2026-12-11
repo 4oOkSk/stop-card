@@ -518,4 +518,153 @@ class PermissionPolicyTest {
         p.reconcile(world(task()), at = 1)
         assertTrue(p.valid(p.manual(a.packageName)!!))
     }
+
+    @Test fun restoredDormantPersistedTasksAfterInitialReconcileDoNotBecomeUncertain() {
+        val p = policy()
+        val dormant = TaskFact(t1, a.packageName, emptySet(), emptySet(), eligible = true)
+        p.reconcile(world(dormant), 10)
+        val view = p.views().single { it.app == a }
+        assertNotEquals("uncertain", view.state)
+        assertEquals(0, view.cards)
+        val decision = p.entry(0, target(kind = EntryKind.BROADCAST), 11, b)
+        assertTrue(decision.allow)
+        assertFalse(decision.wouldBlock)
+        assertNotEquals("task_provenance_unknown", decision.reason)
+
+        // Swiping a dormant restored card only removes the task without creating a stop.
+        p.removed(t1, a.packageName, true, 12)
+        p.reconcile(world(), 13)
+        assertTrue(p.stops(1_000).isEmpty())
+
+        // Tapping a dormant restored task in Recents still activates it as a normal card.
+        val dormant2 = TaskFact(t2, a.packageName, emptySet(), emptySet(), eligible = true)
+        p.reconcile(world(dormant2), 1_001)
+        p.opened(a.packageName, t2, OpenSource.RECENTS, 1_002)
+        p.reconcile(world(task(t2)), 1_003)
+        assertEquals(1, p.views().single { it.app == a }.cards)
+        assertEquals("card", p.views().single { it.app == a }.state)
+
+        // If a dormant task later gains a live activity without an open/visible hook, uncertainty still engages.
+        val dormantB = TaskFact(TaskKey(0, 3, "boot"), b.packageName, emptySet(), emptySet(), eligible = true)
+        p.reconcile(world(task(t2), dormantB), 1_010)
+        assertNotEquals("uncertain", p.views().single { it.app == b }.state)
+        p.reconcile(world(task(t2), dormantB.copy(participants = setOf(b.packageName))), 1_011)
+        assertEquals("uncertain", p.views().single { it.app == b }.state)
+    }
+
+    @Test fun seededStoppedPackagesRestrictUnauthorizedBackgroundWakeupsUntilOpened() {
+        val p = policy()
+        val system = AppKey(0, "android", 1000, 1, "platform")
+        p.setApps(listOf(a, b, c, system), 2)
+        p.updateProcessStates(mapOf(c.packageName to 935), emptySet(), 3, baseline = true)
+        p.seedStopped(setOf(a.packageName, c.packageName), 4)
+        assertTrue(p.isRestricted(a.packageName))
+        assertEquals("stopped", p.views().single { it.app == a }.state)
+        // Already running package is not falsely seeded as stopped.
+        assertFalse(p.isRestricted(c.packageName))
+        assertTrue(p.stops(1_000).isEmpty())
+
+        // Cardless third-party caller is blocked immediately.
+        assertFalse(p.entry(0, target(a, EntryKind.PROVIDER), 10, b).allow)
+        // System caller and active-session caller remain allowed.
+        assertTrue(p.entry(0, target(a, EntryKind.SERVICE), 11, system).allow)
+        p.opened(b.packageName, t2, OpenSource.ACTIVITY, 12)
+        p.reconcile(world(task(t2, b.packageName)), 13)
+        assertTrue(p.entry(0, target(a, EntryKind.PROVIDER), 14, b).allow)
+        // Opening the seeded app clears its restriction.
+        p.opened(a.packageName, t1, OpenSource.LAUNCHER, 15)
+        assertFalse(p.isRestricted(a.packageName))
+    }
+
+    @Test fun idleCachedCardlessAppStopsAfterGraceWindowWithUnlicensedReason() {
+        val p = policy()
+        p.configure(rule.copy(stopIdleBackground = true, generation = 2), 2)
+        p.updateProcessStates(mapOf(a.packageName to 935), emptySet(), 1_000, baseline = true)
+        assertTrue(p.hasIdleCandidate(a.packageName))
+        assertTrue(p.stops(30_999).isEmpty())
+        assertTrue(p.stops(31_000).isEmpty()) // Enters 500ms review window after 30s idle.
+        val ticket = p.stops(31_500).single()
+        assertEquals(a, ticket.app)
+        assertEquals("unlicensed_running", ticket.reason)
+        assertTrue(p.valid(ticket))
+        p.completed(ticket, true, false, 31_501)
+        assertEquals("stopped", p.views().single { it.app == a }.state)
+        assertTrue(p.isRestricted(a.packageName))
+        assertFalse(p.hasIdleCandidate(a.packageName))
+    }
+
+    @Test fun activeProcessNotificationExternalWakeAndSystemBindingCancelIdleStop() {
+        val p = policy()
+        val system = AppKey(0, "android", 1000, 1, "platform")
+        p.setApps(listOf(a, b, c, system), 2)
+        p.configure(rule.copy(stopIdleBackground = true, generation = 2), 2)
+
+        // Active priority (< 900) and invalid/starting priority (1001) never start idle countdown.
+        p.updateProcessStates(mapOf(a.packageName to 500, b.packageName to 1001), emptySet(), 1_000, baseline = true)
+        assertTrue(p.stops(100_000).isEmpty())
+
+        // Active status-bar notification protects idle app until dismissed.
+        p.updateProcessStates(mapOf(a.packageName to 945), setOf(a.packageName), 100_001, baseline = false)
+        assertTrue(p.stops(200_000).isEmpty())
+
+        // Once notification is dismissed, idle countdown starts fresh and matures after 30s.
+        p.updateProcessStates(mapOf(a.packageName to 945), emptySet(), 200_001, baseline = false)
+        assertTrue(p.stops(230_000).isEmpty())
+        assertTrue(p.stops(230_001).isEmpty())
+        val ticket = p.stops(230_501).single()
+        assertTrue(p.valid(ticket))
+
+        // Fresh notification posted before commit immediately invalidates the in-flight ticket.
+        p.notificationPosted(a.packageName, 230_502)
+        assertFalse(p.valid(ticket))
+        assertTrue(p.stops(300_000).isEmpty())
+
+        // Dismiss again, mature ticket, then verify external background activity resets and invalidates.
+        p.updateProcessStates(mapOf(a.packageName to 945), emptySet(), 300_001, baseline = false)
+        p.stops(330_001)
+        val ticket2 = p.stops(330_501).single()
+        assertTrue(p.valid(ticket2))
+        p.backgroundActivity(a.packageName, 330_502)
+        assertFalse(p.valid(ticket2))
+        assertTrue(p.stops(400_000).isEmpty())
+
+        // System binding (e.g., SyncAdapter or QS tile) cancels idle stop while active.
+        p.updateProcessStates(mapOf(a.packageName to 945), emptySet(), 400_001, baseline = false)
+        p.stops(430_001)
+        val ticket3 = p.stops(430_501).single()
+        assertTrue(p.valid(ticket3))
+        val flow = p.beginFlow("android", null, target(a, EntryKind.BIND), 430_502, systemBinding = true)!!
+        assertFalse(p.valid(ticket3))
+        assertTrue(p.bind(flow, "sync-conn", target(a, EntryKind.BIND), 430_503, system))
+        assertTrue(p.stops(500_000).isEmpty())
+        assertTrue(p.unbind("sync-conn", 500_001))
+
+        // Unknown notification snapshot (null) or sampling failure fails safe and never issues idle stops.
+        p.updateProcessStates(mapOf(a.packageName to 945), null, 500_002, baseline = false)
+        assertTrue(p.stops(600_000).isEmpty())
+        p.updateProcessStates(mapOf(a.packageName to 945), emptySet(), 600_001, baseline = false)
+        p.clearIdleCandidates(610_000)
+        assertTrue(p.stops(700_000).isEmpty())
+    }
+
+    @Test fun sharedUidIdleBackgroundRequiresAllRunningSiblingsIdle() {
+        val sibling = b.copy(uid = a.uid)
+        val group = setOf(a.packageName, sibling.packageName)
+        val p = policy()
+        p.setApps(listOf(a, sibling, c), 2)
+        p.configure(rule.copy(stopIdleBackground = true, generation = 2), 2)
+
+        // a is idle-cached while sibling b is still actively running (adj 500).
+        p.updateProcessStates(mapOf(a.packageName to 935, sibling.packageName to 500), emptySet(), 1_000, baseline = true)
+        p.stops(31_000)
+        val ticketA = p.stops(31_500).single { it.app == a }
+        assertFalse(p.valid(ticketA, group))
+
+        // Once sibling b also settles to idle-cached for 30s, both become pending and valid.
+        p.updateProcessStates(mapOf(a.packageName to 935, sibling.packageName to 935), emptySet(), 32_000, baseline = false)
+        p.stops(62_000)
+        val tickets = p.stops(62_500)
+        assertEquals(setOf(a, sibling), tickets.map { it.app }.toSet())
+        assertTrue(tickets.all { p.valid(it, group) })
+    }
 }

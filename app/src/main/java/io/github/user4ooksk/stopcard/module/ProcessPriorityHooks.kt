@@ -178,16 +178,25 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         }
     }
 
-    fun runningPackages(): Set<String> {
+    fun runningProcessAdjs(): Map<String, Int> {
         val service = ams ?: error("No process service")
         return synchronized(service) {
             synchronized(reflection.field(service, "mProcLock")!!) {
-                buildSet {
+                buildMap {
                     for (record in processRecords(service)) {
                         val info = reflection.field(record, "info") as ApplicationInfo
                         val uid = reflection.field(record, "uid") as Int
                         if ((reflection.call(record, "getPid") as Int) <= 0 || !regularProcess(uid, info)) continue
-                        add(info.packageName)
+                        val rawAdj = reflection.call(processState(record), "getCurAdj") as Int
+                        // Only confirmed cached priorities (900..999) count as idle; invalid/starting
+                        // values such as 1001 are normalized below 900 so they stay protected.
+                        val adj = if (rawAdj in PermissionPolicy.CACHED_MIN_ADJ..PermissionPolicy.CACHED_MAX_ADJ) rawAdj
+                            else minOf(rawAdj, PermissionPolicy.CACHED_MIN_ADJ - 1)
+                        fun recordPkg(pkg: String) {
+                            val previous = this[pkg]
+                            if (previous == null || adj < previous) this[pkg] = adj
+                        }
+                        recordPkg(info.packageName)
                         val list = runCatching { reflection.call(record, "getPackageList") as? Array<*> }.getOrNull()
                             ?: sequenceOf("mPkgList", "pkgList").firstNotNullOfOrNull { name ->
                                 runCatching {
@@ -195,7 +204,7 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
                                     if (value is Map<*, *>) value.keys.toTypedArray() else reflection.call(value, "getPackageList") as? Array<*>
                                 }.getOrNull()
                             }
-                        if (list != null) addAll(list.filterIsInstance<String>())
+                        if (list != null) list.filterIsInstance<String>().forEach(::recordPkg)
                     }
                 }
             }

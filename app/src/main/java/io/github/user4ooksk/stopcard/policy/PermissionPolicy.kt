@@ -52,6 +52,7 @@ data class AccessRule(
     val generation: Long = 0,
     val reviewMs: Long = 500,
     val hiddenReviewMs: Long = 30_000,
+    val stopIdleBackground: Boolean = false,
     val exceptions: Set<AppKey> = emptySet(),
     val essential: Map<String, Set<String>> = emptyMap(),
 )
@@ -88,6 +89,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         val states: Map<String, PermissionView> = emptyMap(),
         val versions: Map<String, Long> = emptyMap(),
         val restricted: Set<String> = emptySet(),
+        val idleCandidates: Set<String> = emptySet(),
     )
 
     private val tracks = LinkedHashMap<String, CardState>()
@@ -99,6 +101,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     private var rule = AccessRule()
     private var ready = false
     private var paused = true
+    private var notificationsKnown = false
     private var boot: String? = null
     private var lastSnapshotSeq = 0L
     private var lastNow = 0L
@@ -137,6 +140,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             invalidate(pkg)
             t.due = null
             t.observation = null
+            if (!next.stopIdleBackground) cancelIdleStop(pkg, t)
         }
         publish(time(at))
     }
@@ -148,6 +152,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         for ((pkg, t) in tracks) {
             invalidate(pkg)
             t.due = null
+            cancelIdleStop(pkg, t)
         }
         publish(time(at))
     }
@@ -158,6 +163,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         for ((pkg, t) in tracks) {
             invalidate(pkg)
             t.due = null
+            cancelIdleStop(pkg, t)
         }
         publish(time(at))
     }
@@ -176,6 +182,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         t.closing = false
         t.initialClose = false
         t.restricted = false
+        t.idleSince = null
         t.lastActiveAt = now
         t.due = null
         t.observation = null
@@ -194,6 +201,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         val now = time(at)
         t.lastMutationSeq = maxOf(t.lastMutationSeq, snapshotSeq)
         invalidate(pkg)
+        cancelIdleStop(pkg, t)
         t.due = null
         t.openedUntil = now + rule.hiddenReviewMs
         t.reason = "opening_activity"
@@ -205,6 +213,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         val t = track(pkg) ?: return
         val now = time(at)
         invalidate(pkg)
+        cancelIdleStop(pkg, t)
         t.due = null
         t.openedUntil = now + rule.hiddenReviewMs
         publish(now)
@@ -228,6 +237,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             t.restricted = false
             t.closing = false
             t.initialClose = false
+            t.idleSince = null
             t.due = null
             // A document displayed during an active session continues that session. Hidden
             // sibling tasks do not inherit it; reconciliation still verifies task ownership.
@@ -263,15 +273,20 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         if (boot != null && first) {
             operations.clear()
             visibleWindows.clear()
+            notificationsKnown = false
             for ((pkg, t) in tracks) {
                 invalidate(pkg)
                 t.activated.clear()
                 t.cards = emptySet()
                 t.candidates = emptySet()
+                t.activeCandidates = emptySet()
                 t.closing = false
                 t.initialClose = false
                 t.restricted = false
                 t.due = null
+                t.idleCached = false
+                t.idleSince = null
+                t.hasNotification = false
                 t.openedUntil = 0
                 t.widgetUntil = 0
                 t.uncertainTasks.clear()
@@ -293,19 +308,24 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             if (newer(pkg)) continue
             val owned = byOwner[pkg].orEmpty()
             val eligible = owned.filter { it.eligible }.mapTo(HashSet()) { it.key }
+            // Restored pre-reboot recents have no live activities or visible windows until opened.
+            val liveEligible = owned.filter {
+                it.eligible && (it.participants.isNotEmpty() || it.visiblePackages.isNotEmpty())
+            }.mapTo(HashSet()) { it.key }
             val wasCards = t.cards
-            val appeared = eligible - t.candidates
+            val appeared = liveEligible - t.activeCandidates
             if (!first && (appeared - t.activated).isNotEmpty()) {
                 // A missed open is uncertainty, not permission. Cancel the old stop and wait for
                 // event provenance. It must never kill a newly opened session using an old ticket.
                 invalidate(pkg)
                 t.due = null
+                cancelIdleStop(pkg, t)
                 t.uncertainTasks += appeared - t.activated
             }
             val onScreen = pkg in world.visiblePackages || world.tasks.any { it.key.userId == 0 && pkg in it.visiblePackages }
             if (onScreen != t.visible) {
                 invalidate(pkg)
-                if (onScreen) { t.restricted = false; t.closing = false; t.lastActiveAt = now }
+                if (onScreen) { t.restricted = false; t.closing = false; t.idleSince = null; t.lastActiveAt = now }
             }
             t.visible = onScreen
             if (onScreen) {
@@ -324,12 +344,14 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
                 if (t.reason == "user_closed") t.closing = false
             }
             t.candidates = eligible
+            t.activeCandidates = liveEligible
             if (t.initialClose) {
                 if (t.cards.isEmpty() && !onScreen) t.close()
                 t.initialClose = false
             }
             if (wasCards != t.cards) invalidate(pkg)
             if (t.cards.isNotEmpty() || onScreen) {
+                cancelIdleStop(pkg, t)
                 t.due = null
                 t.stopped = false
                 t.observation = null
@@ -368,6 +390,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
                 return null
             }
             operations.grant(existing, grant, now + rule.hiddenReviewMs)
+            tracks[target.packageName]?.let { cancelIdleStop(target.packageName, it) }
             invalidate(target.packageName)
             publish(now)
             return existing.id
@@ -377,6 +400,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         val f = Flow(id, source, sourceActivity, observed, systemBinding)
         operations.grant(f, Grant(apps.getValue(source), target), now + rule.hiddenReviewMs)
         flows[id] = f
+        tracks[target.packageName]?.let { cancelIdleStop(target.packageName, it) }
         invalidate(target.packageName)
         invalidate(source)
         publish(now)
@@ -391,6 +415,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         if (f.grantCount >= MAX_FLOW_TARGETS && f.grants.none { it == grant }) return false
         val now = time(at)
         operations.grant(f, grant, now + rule.hiddenReviewMs)
+        tracks[target.packageName]?.let { cancelIdleStop(target.packageName, it) }
         invalidate(target.packageName)
         publish(now)
         return true
@@ -517,12 +542,29 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         }
     }
 
+    /** Carry over packages already stopped by Android before this boot without starting sweeps. */
+    @Synchronized fun seedStopped(packages: Set<String>, at: Long = 0) {
+        val now = time(at)
+        for (pkg in packages) {
+            if (pkg in rule.essential) continue
+            val t = track(pkg) ?: continue
+            if (t.running || t.closing || t.stopped || permitted(t, now)) continue
+            t.stopped = true
+            t.restricted = true
+            t.idleSince = null
+            invalidate(pkg)
+        }
+        publish(now)
+    }
+
     /** Known running evidence permits a targeted review, never an initialization sweep. */
     @Synchronized fun runningWithoutPermission(pkg: String, at: Long = 0) {
         val t = track(pkg) ?: return
         val now = time(at)
         t.running = true
         t.stopped = false
+        t.idleCached = false
+        cancelIdleStop(pkg, t)
         if (!t.restricted) { publish(now); return }
         t.closing = true
         t.reason = "closed_app_restarted"
@@ -531,15 +573,71 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
 
     /** The first running snapshot is a baseline; later process starts permit targeted review. */
     @Synchronized fun running(packages: Set<String>, at: Long = 0, baseline: Boolean) {
-        for (pkg in packages) track(pkg)
+        updateProcessStates(packages.associateWith { ACTIVE_UNKNOWN_ADJ }, null, at, baseline)
+    }
+
+    /**
+     * Refresh running process priorities and active status-bar notifications.
+     * Only packages whose processes are all cached-empty (curAdj in 900..999) and that hold no
+     * active notification qualify for delayed cardless idle stops.
+     */
+    @Synchronized fun updateProcessStates(
+        runningAdjs: Map<String, Int>,
+        activeNotifications: Set<String>?,
+        at: Long = 0,
+        baseline: Boolean,
+    ) {
+        val now = time(at)
+        notificationsKnown = activeNotifications != null
+        for (pkg in runningAdjs.keys) track(pkg)
         for ((pkg, t) in tracks) {
-            val started = !t.running && pkg in packages
-            t.running = pkg in packages
+            val minAdj = runningAdjs[pkg]
+            val isRunning = minAdj != null
+            val isIdleCached = minAdj != null && minAdj in CACHED_MIN_ADJ..CACHED_MAX_ADJ
+            val hasNotification = activeNotifications != null && pkg in activeNotifications
+            val started = !t.running && isRunning
+            t.running = isRunning
+            t.idleCached = isIdleCached
+            if (activeNotifications != null) t.hasNotification = hasNotification
             if (started) t.stopped = false
             if (!baseline && started && t.restricted) {
-                t.closing = true; t.reason = "closed_app_restarted"; t.due = null
+                t.closing = true
+                t.reason = "closed_app_restarted"
+                t.due = null
+                t.idleSince = null
+            }
+            if (!isRunning || !isIdleCached || !notificationsKnown || hasNotification || !rule.stopIdleBackground || permitted(t, now)) {
+                cancelIdleStop(pkg, t)
+            } else if (!t.closing && !t.stopped && t.idleSince == null) {
+                t.idleSince = now
             }
         }
+        publish(now)
+    }
+
+    /** Suspend cardless idle stops when process sampling fails. */
+    @Synchronized fun clearIdleCandidates(at: Long = 0) {
+        for ((pkg, t) in tracks) {
+            t.idleCached = false
+            cancelIdleStop(pkg, t)
+        }
+        publish(time(at))
+    }
+
+    /** An active notification protects a cardless background app from idle auto-stop. */
+    @Synchronized fun notificationPosted(pkg: String, at: Long = 0) {
+        val t = track(pkg) ?: return
+        t.hasNotification = true
+        cancelIdleStop(pkg, t)
+        publish(time(at))
+    }
+
+    /** Allowed external background entry resets any pending cardless idle stop window. */
+    @Synchronized fun backgroundActivity(pkg: String, at: Long = 0) {
+        val t = tracks[pkg] ?: return
+        if (t.idleSince == null && !(t.closing && t.reason == "unlicensed_running")) return
+        t.idleCached = false
+        cancelIdleStop(pkg, t)
         publish(time(at))
     }
 
@@ -549,6 +647,23 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         reviewFlows(now)
         val result = ArrayList<StopTicket>()
         for ((pkg, t) in tracks) {
+            if (t.closing && t.reason == "unlicensed_running" &&
+                (!rule.stopIdleBackground || !t.running || !t.idleCached || t.hasNotification || !notificationsKnown || permitted(t, now))) {
+                cancelIdleStop(pkg, t)
+                continue
+            }
+            if (!t.closing && !t.stopped && t.running && t.idleCached && notificationsKnown && !t.hasNotification &&
+                rule.stopIdleBackground && !permitted(t, now)) {
+                val since = t.idleSince ?: now.also { t.idleSince = it }
+                if (now - since >= rule.hiddenReviewMs) {
+                    t.closing = true
+                    t.reason = "unlicensed_running"
+                    t.due = null
+                    invalidate(pkg)
+                }
+            } else if (!t.closing && (!t.running || !t.idleCached || t.hasNotification || !notificationsKnown || !rule.stopIdleBackground || permitted(t, now))) {
+                t.idleSince = null
+            }
             if (!t.closing || t.stopped || permitted(t, now)) {
                 t.due = null
                 continue
@@ -613,6 +728,9 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             t.stopped = true
             t.restricted = true
             t.running = false
+            t.idleCached = false
+            t.idleSince = null
+            t.hasNotification = false
             t.closing = false
             t.due = null
             // Android can retain a stopped task's thumbnail. A manual stop revokes its old
@@ -671,6 +789,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     fun hasSession(app: AppKey): Boolean = published.apps[app.packageName] == app &&
         published.states[app.packageName]?.let { it.visible || it.cards > 0 || it.flows > 0 || it.state == "opening" } == true
     fun isRestricted(pkg: String): Boolean = pkg in published.restricted
+    fun hasIdleCandidate(pkg: String): Boolean = pkg in published.idleCandidates
     fun flowDetails(): List<String> = synchronized(this) {
         flows.values.map { f ->
             val stage = if (f.observed) "observed" else "active"
@@ -684,6 +803,15 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         t.app in rule.exceptions || t.app.packageName in rule.essential || t.visible ||
             t.cards.isNotEmpty() || t.openedUntil > now || t.widgetUntil > now || t.uncertainTasks.isNotEmpty() ||
             flows.values.any { it.contains(t.app.packageName) }
+
+    private fun cancelIdleStop(pkg: String, t: CardState) {
+        t.idleSince = null
+        if (t.closing && t.reason == "unlicensed_running") {
+            t.closing = false
+            t.due = null
+            invalidate(pkg)
+        }
+    }
 
     private fun track(pkg: String): CardState? = tracks[pkg] ?: apps[pkg]?.let { CardState(it).also { track -> tracks[pkg] = track; invalidate(pkg) } }
     private fun invalidate(pkg: String) { revisions[pkg] = ++serial }
@@ -714,13 +842,19 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             }
             PermissionView(t.app, t.cards.size, t.visible, activeFlows, state, reasons, t.due, t.running, t.lastActiveAt)
         }
-        published = Published(rule, ready, paused, apps, states, revisions.toMap(),
-            tracks.filterValues { it.restricted }.keys.toSet())
+        published = Published(
+            rule, ready, paused, apps, states, revisions.toMap(),
+            tracks.filterValues { it.restricted }.keys.toSet(),
+            tracks.filterValues { it.idleSince != null || (it.closing && it.reason == "unlicensed_running") }.keys.toSet(),
+        )
     }
 
     companion object {
         const val OPEN_CONFIRM_MS = 3_000L
         const val RETRY_MS = 30_000L
+        const val CACHED_MIN_ADJ = 900
+        const val CACHED_MAX_ADJ = 999
+        private const val ACTIVE_UNKNOWN_ADJ = 899
         private const val WIDGET_ENQUEUE_MS = 10_000L
         private const val MAX_TASKS = 512
         private const val MAX_FLOWS = 128

@@ -45,6 +45,8 @@ data class AppSettings(
     val recentVisibleSeconds: Int = 30,
     /** Optional cached process priority adjustment. Disabled by default. */
     val extraKeepAlive: Boolean = false,
+    /** Automatically stop cardless managed apps once idle-cached with no unread notification. */
+    val stopIdleBackground: Boolean = true,
     val showSystemApps: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,

@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Message
 import android.os.SystemClock
+import android.os.UserManager
 import android.provider.Settings
 import io.github.user4ooksk.stopcard.BuildConfig
 import io.github.user4ooksk.stopcard.policy.*
@@ -65,6 +66,7 @@ object ModuleRuntime : FrameworkCallbacks {
     private var acceptedConfig: ModuleProtocol.Config? = null
     private var runningBaseline = false
     private var runningSampleOk = false
+    private var stoppedSeeded = false
     private var lastRunningAt = -5_000L
     @Volatile private var protectedPriorities = emptyMap<Int, PriorityGrant>()
     @Volatile private var prioritySampleAt = 0L
@@ -82,11 +84,12 @@ object ModuleRuntime : FrameworkCallbacks {
     private var lastRoleAttempt = -30_000L
     private var lastWatchAttempt = -30_000L
     private var packageWatchReady = false
+    private var unlockWatchReady = false
     private var networkWatchReady = false
     @Volatile private var controlObserver: FileObserver? = null
     @Volatile private var commandObserver: FileObserver? = null
     private val watchedSettings = HashSet<String>()
-    private val factObserversReady: Boolean get() = controlObserver != null && packageWatchReady && networkWatchReady && watchedSettings.containsAll(SystemFacts.WATCHED_SETTINGS)
+    private val factObserversReady: Boolean get() = controlObserver != null && packageWatchReady && unlockWatchReady && networkWatchReady && watchedSettings.containsAll(SystemFacts.WATCHED_SETTINGS)
 
     @Synchronized fun attach(loader: ClassLoader) {
         if (attached) return
@@ -187,6 +190,14 @@ object ModuleRuntime : FrameworkCallbacks {
             readConfig()
         }
         runCatching { refreshRecovery() }.onFailure { diagnostics.recovery = "unavailable" }
+        // Persisted primary-user recent tasks and CE package state are loaded on user unlock.
+        // Wait until user 0 is unlocked before taking the initial baseline snapshot.
+        if (!userUnlocked(context!!)) {
+            control.withdraw()
+            policy.unknown()
+            diagnostics.taskSource = "booting"
+            return
+        }
         if (!factsFresh || now() - lastInventoryAt >= 30_000) refreshFacts()
         configure()
         // Populate inventory before installing hooks so post-boot activity bursts do not overflow pendingFacts.
@@ -204,7 +215,13 @@ object ModuleRuntime : FrameworkCallbacks {
         }
         adapter.discover()
         if (now() - lastRunningAt >= 5_000) {
-            runCatching { policy.running(adapter.runningPackages(), baseline = !runningBaseline) }
+            runCatching {
+                policy.updateProcessStates(
+                    adapter.runningProcessAdjs(),
+                    adapter.activeNotificationPackages(),
+                    baseline = !runningBaseline,
+                )
+            }
                 .onSuccess {
                     runningBaseline = true
                     runningSampleOk = true
@@ -212,6 +229,7 @@ object ModuleRuntime : FrameworkCallbacks {
                 }
                 .onFailure {
                     runningSampleOk = false
+                    policy.clearIdleCandidates()
                     lastError = "running:${it.javaClass.simpleName}"
                 }
             lastRunningAt = now()
@@ -227,6 +245,10 @@ object ModuleRuntime : FrameworkCallbacks {
         if (lastError?.startsWith("task:") == true) lastError = null
         world = latest
         policy.reconcile(latest)
+        if (!stoppedSeeded && runningBaseline && runningSampleOk) {
+            facts?.stoppedPackages?.let(policy::seedStopped)
+            stoppedSeeded = true
+        }
         adapter.reconcileOperations(policy.operationTokens())
         if (coreHooksReady()) control.reconcile(tickGeneration) else control.withdraw()
         diagnostics.taskSource = if (ready) "ok" else "initializing"
@@ -337,6 +359,7 @@ object ModuleRuntime : FrameworkCallbacks {
             generation = c.configGeneration,
             reviewMs = c.reviewMs,
             hiddenReviewMs = c.recentVisibleMs,
+            stopIdleBackground = c.stopIdleBackground,
             exceptions = c.exceptionIdentities.filterTo(HashSet()) { inventory.apps[it.packageName] == it },
             essential = inventory.essential,
         ))
@@ -392,6 +415,16 @@ object ModuleRuntime : FrameworkCallbacks {
                 system.currentGroup(ticket.app.uid) != group ||
                 group.any { pkg -> facts?.apps?.get(pkg)?.let { system.currentIdentity(pkg) == it } != true })
                 return "identity_unknown"
+            if (command == null && ticket.reason == "unlicensed_running") {
+                val liveAdjs = adapter.runningProcessAdjs()
+                val liveNotifications = adapter.refreshActiveNotificationPackages()
+                val adj = liveAdjs[ticket.app.packageName]
+                if (liveNotifications == null || ticket.app.packageName in liveNotifications ||
+                    adj == null || adj !in PermissionPolicy.CACHED_MIN_ADJ..PermissionPolicy.CACHED_MAX_ADJ) {
+                    policy.updateProcessStates(liveAdjs, liveNotifications, baseline = false)
+                    return "canceled"
+                }
+            }
             if (ticket.app.uid < 10000 || !policy.valid(ticket, group)) {
                 policy.completed(ticket, false, false)
                 store.event(ticket.app.packageName, "blocked", "shared_uid_or_role")
@@ -523,6 +556,11 @@ object ModuleRuntime : FrameworkCallbacks {
         if (result.allow && result.reason == "caller_unknown_or_system" && policy.isRestricted(target.packageName)) {
             policy.reviewLater(target.packageName)
             wake()
+        } else if (result.allow && userId == 0 && target.kind != EntryKind.ACTIVITY &&
+            !policy.isRestricted(target.packageName) &&
+            (caller == null || caller.packageName != target.packageName) &&
+            policy.hasIdleCandidate(target.packageName)) {
+            policy.backgroundActivity(target.packageName)
         }
         recordDecision(target, result, caller)
         // A notification from the target itself proves running state. A proxy notification does
@@ -562,6 +600,10 @@ object ModuleRuntime : FrameworkCallbacks {
         val tracked = policy.widgetQueued(token, caller, target)
         wake()
         return tracked
+    }
+
+    override fun notificationPosted(packageName: String) {
+        policy.notificationPosted(packageName)
     }
 
     override fun fault(capability: String, cause: Throwable) {
@@ -783,6 +825,13 @@ object ModuleRuntime : FrameworkCallbacks {
                 packageWatchReady = true
             }
         }.onFailure { lastError = "package_observer:${it.javaClass.simpleName}" }
+        runCatching {
+            if (!unlockWatchReady) {
+                ctx.registerReceiver(object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) { dirty() } },
+                    IntentFilter(Intent.ACTION_USER_UNLOCKED), null, h)
+                unlockWatchReady = true
+            }
+        }.onFailure { lastError = "unlock_observer:${it.javaClass.simpleName}" }
         val settings = object : ContentObserver(h) { override fun onChange(selfChange: Boolean) { dirty() } }
         for (setting in SystemFacts.WATCHED_SETTINGS) runCatching {
             if (setting !in watchedSettings) {
@@ -803,9 +852,12 @@ object ModuleRuntime : FrameworkCallbacks {
         }.onFailure { lastError = "network_observer:${it.javaClass.simpleName}" }
         if (factObserversReady && lastError?.let {
             it.startsWith("control_observer:") || it.startsWith("package_observer:") ||
-                it.startsWith("settings_observer:") || it.startsWith("network_observer:")
+                it.startsWith("unlock_observer:") || it.startsWith("settings_observer:") || it.startsWith("network_observer:")
         } == true) lastError = null
     }
+
+    private fun userUnlocked(ctx: Context): Boolean =
+        ctx.getSystemService(UserManager::class.java)?.isUserUnlocked == true
 
     private fun watchRoles(ctx: Context) {
         lastRoleAttempt = now()

@@ -49,6 +49,7 @@ object ModuleProtocol {
         val reviewMs: Long = 500,
         val recentVisibleMs: Long = 30_000,
         val extraKeepAlive: Boolean = false,
+        val stopIdleBackground: Boolean = true,
         val userId: Int = 0,
         val configGeneration: Long = 0,
         val selfPackage: String = "",
@@ -61,6 +62,7 @@ object ModuleProtocol {
             put("reviewMs", reviewMs)
             put("recentVisibleMs", recentVisibleMs)
             put("extraKeepAlive", extraKeepAlive)
+            put("stopIdleBackground", stopIdleBackground)
             put("userId", userId)
             put("configGeneration", configGeneration)
             put("selfPackage", selfPackage)
@@ -77,6 +79,10 @@ object ModuleProtocol {
                 if (o.get("reviewMs") !is Int && o.get("reviewMs") !is Long) return null
                 if (o.get("recentVisibleMs") !is Int && o.get("recentVisibleMs") !is Long) return null
                 if (o.get("extraKeepAlive") !is Boolean) return null
+                val stopIdleBackground = if (o.has("stopIdleBackground")) {
+                    if (o.get("stopIdleBackground") !is Boolean) return null
+                    o.getBoolean("stopIdleBackground")
+                } else true
                 if (o.get("userId") !is Int || o.getInt("userId") != 0) return null
                 val generation = o.get("configGeneration")
                 if ((generation !is Int && generation !is Long) || o.getLong("configGeneration") <= 0) return null
@@ -94,6 +100,7 @@ object ModuleProtocol {
                     reviewMs = o.getLong("reviewMs").coerceIn(200, 30_000),
                     recentVisibleMs = o.getLong("recentVisibleMs").coerceIn(0, 10 * 60_000),
                     extraKeepAlive = o.getBoolean("extraKeepAlive"),
+                    stopIdleBackground = stopIdleBackground,
                     userId = 0,
                     configGeneration = o.getLong("configGeneration"),
                     selfPackage = selfPackage,

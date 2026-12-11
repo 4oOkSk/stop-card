@@ -71,6 +71,7 @@ class SettingsRepository(context: Context, scope: CoroutineScope) {
             prefs[REVIEW_MS] = next.reviewMs
             prefs[RECENT_VISIBLE_SECONDS] = next.recentVisibleSeconds
             prefs[EXTRA_KEEP_ALIVE] = next.extraKeepAlive
+            prefs[STOP_IDLE_BACKGROUND] = next.stopIdleBackground
             prefs[SHOW_SYSTEM_APPS] = next.showSystemApps
             prefs[THEME_MODE] = next.themeMode.name
             prefs[DYNAMIC_COLOR] = next.dynamicColor
@@ -86,6 +87,7 @@ class SettingsRepository(context: Context, scope: CoroutineScope) {
             reviewMs = this[REVIEW_MS] ?: defaults.reviewMs,
             recentVisibleSeconds = this[RECENT_VISIBLE_SECONDS] ?: defaults.recentVisibleSeconds,
             extraKeepAlive = this[EXTRA_KEEP_ALIVE] ?: defaults.extraKeepAlive,
+            stopIdleBackground = this[STOP_IDLE_BACKGROUND] ?: defaults.stopIdleBackground,
             showSystemApps = this[SHOW_SYSTEM_APPS] ?: defaults.showSystemApps,
             themeMode = this[THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: defaults.themeMode,
             dynamicColor = this[DYNAMIC_COLOR] ?: defaults.dynamicColor,
@@ -99,6 +101,7 @@ class SettingsRepository(context: Context, scope: CoroutineScope) {
         val REVIEW_MS = longPreferencesKey("review_ms")
         val RECENT_VISIBLE_SECONDS = intPreferencesKey("recent_visible_seconds")
         val EXTRA_KEEP_ALIVE = booleanPreferencesKey("extra_keep_alive")
+        val STOP_IDLE_BACKGROUND = booleanPreferencesKey("stop_idle_background")
         val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")

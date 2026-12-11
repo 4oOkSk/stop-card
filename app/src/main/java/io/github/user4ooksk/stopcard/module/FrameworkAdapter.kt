@@ -29,6 +29,7 @@ interface FrameworkCallbacks {
     fun component(token: String, source: String?, target: CallTarget, added: Boolean): Boolean
     fun widgetRemoving(packageName: String)
     fun widgetQueued(token: String, target: CallTarget): Boolean
+    fun notificationPosted(packageName: String)
     fun fault(capability: String, cause: Throwable)
     fun stopGuard(packageName: String): Boolean
     fun priority(pid: Int, uid: Int, nativeAdj: Int): Int
@@ -100,7 +101,12 @@ class FrameworkAdapter(private val loader: ClassLoader, boot: String, sink: Fram
     fun forceStop(ticket: StopTicket): Boolean = processes.forceStop(ticket)
     fun priorityProcesses(apps: Map<String, AppKey>): List<PriorityProcess> = processes.priorityProcesses(apps)
     fun recomputePriority(changedPids: Set<Int>): Set<Int> = processes.recomputePriority(changedPids)
-    fun runningPackages(): Set<String> = processes.runningPackages()
+    fun runningProcessAdjs(): Map<String, Int> = processes.runningProcessAdjs()
+    fun activeNotificationPackages(): Set<String>? = components.activeNotificationPackages()
+    fun refreshActiveNotificationPackages(): Set<String>? {
+        components.refreshNotificationIntents(force = true)
+        return components.activeNotificationPackages()
+    }
 
     fun reconcileOperations(tracked: Set<String>) {
         lifetimes.prune(tracked)
