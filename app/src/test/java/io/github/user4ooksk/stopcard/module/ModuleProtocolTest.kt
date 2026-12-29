@@ -50,7 +50,7 @@ class ModuleProtocolTest {
     }
 
     @Test
-    fun `existing version 2 configuration loads without redundant name and role fields`() {
+    fun `current configuration loads without redundant name and role fields`() {
         val key = AppKey(0, "example.app", 10001, 10, "a".repeat(64))
         val config = config().copy(exceptionIdentities = setOf(key))
         val oldDocument = JSONObject(config.toJson())
@@ -74,7 +74,6 @@ class ModuleProtocolTest {
             configGeneration = 5,
             observeOnly = true,
             paused = false,
-            cards = listOf(ModuleProtocol.Card(3, "com.example.a", visible = true, excluded = false)),
             apps = listOf(
                 RunningApp(
                     packageName = "com.example.a",
@@ -82,7 +81,6 @@ class ModuleProtocolTest {
                     visible = true,
                     stopped = false,
                     stopInMs = -1,
-                    reason = null,
                     state = "card",
                 ),
             ),
@@ -94,8 +92,7 @@ class ModuleProtocolTest {
         )
         val parsed = ModuleProtocol.ModuleState.fromJson(state.toJson())
         assertNotNull(parsed)
-        assertEquals(1, parsed!!.cards.size)
-        assertEquals("com.example.a", parsed.cards.single().packageName)
+        assertEquals("com.example.a", parsed!!.apps.single().packageName)
         assertEquals(1, parsed.apps.single().cards)
         assertEquals("unavailable", parsed.notificationControl)
     }
@@ -116,27 +113,15 @@ class ModuleProtocolTest {
             expiresAt = System.currentTimeMillis() + 10_000,
             stop = listOf("com.example.a"),
             identities = setOf(AppKey(0, "com.example.a", 10001, 1, "a".repeat(64))),
-            stopAll = false,
         )
         assertEquals(command, ModuleProtocol.Command.fromJson(command.toJson()))
-        val all = ModuleProtocol.Command(
-            id = 10,
-            configGeneration = 1,
-            expiresAt = System.currentTimeMillis() + 10_000,
-            stopAll = true,
-        )
-        assertTrue(ModuleProtocol.Command.fromJson(all.toJson())!!.stopAll)
     }
 
     @Test
     fun `runtime reason codes match the UI contract`() {
         assertEquals(StopReason.CARD_REMOVED, StopReason.of("card_removed"))
-        assertEquals(StopReason.LAST_VISIBLE, StopReason.of("last_visible"))
-        assertEquals(StopReason.FLOW_FINISHED, StopReason.of("flow_finished"))
         assertEquals(StopReason.UNLICENSED_RUNNING, StopReason.of("unlicensed_running"))
-        assertEquals(StopReason.REVIEW, StopReason.of("review"))
         assertEquals(StopReason.BLOCKED, StopReason.of("blocked"))
-        assertEquals(StopReason.CANCELED, StopReason.of("canceled"))
     }
 
     @Test
@@ -148,7 +133,7 @@ class ModuleProtocolTest {
         )
         val nonPrimary = valid.toJson().replace("\"userId\":0", "\"userId\":10")
         assertEquals(null, ModuleProtocol.Config.fromJson(nonPrimary))
-        val incomplete = """{"protocol":2,"enabled":true,"userId":0,"selfPackage":"io.github.user4ooksk.stopcard"}"""
+        val incomplete = """{"protocol":3,"enabled":true,"userId":0,"selfPackage":"io.github.user4ooksk.stopcard"}"""
         assertEquals(null, ModuleProtocol.Config.fromJson(incomplete))
     }
 
@@ -212,7 +197,6 @@ class ModuleProtocolTest {
     @Test fun `log clear is exclusive and commands require valid identities and positive IDs`() {
         val c = ModuleProtocol.Command(id = 1, configGeneration = 10, expiresAt = 10000, clearLog = true)
         assertEquals(c, ModuleProtocol.Command.fromJson(c.toJson()))
-        assertEquals(null, ModuleProtocol.Command.fromJson(c.copy(stopAll = true).toJson()))
         assertEquals(null, ModuleProtocol.Command.fromJson(c.copy(id = 0).toJson()))
         assertEquals(null, ModuleProtocol.Command.fromJson(c.copy(clearLog = false, stop = listOf("bad/pkg")).toJson()))
     }
@@ -227,7 +211,7 @@ class ModuleProtocolTest {
         assertEquals(false, ModuleProtocol.ModuleState.fromJson(legacyJson)!!.emergencyDisabled)
     }
 
-    @Test fun `version two documents reject missing required fields`() {
+    @Test fun `current documents reject missing required fields`() {
         val config = JSONObject(config().toJson()).apply { remove("extraKeepAlive") }
         assertNull(ModuleProtocol.Config.fromJson(config.toString()))
         val command = ModuleProtocol.Command(1, 10, 1000, clearLog = true)
@@ -240,7 +224,7 @@ class ModuleProtocolTest {
         }
     }
 
-    @Test fun `state completeness round trips and older version two states retain defaults`() {
+    @Test fun `state completeness round trips and optional status flags retain defaults`() {
         val state = ModuleProtocol.ModuleState(appsComplete = false, essentialComplete = false,
             runningSampleOk = false, stateTruncated = true)
         assertEquals(state, ModuleProtocol.ModuleState.fromJson(state.toJson()))
@@ -273,5 +257,22 @@ class ModuleProtocolTest {
         val command = ModuleProtocol.Command(1, 10, 10_000, clearLog = true)
         val doc = JSONObject(command.toJson()).put("padding", "点".repeat(ModuleProtocol.MAX_COMMAND_BYTES / 3))
         assertNull(ModuleProtocol.Command.fromJson(doc.toString()))
+    }
+
+    @Test fun compactReceiptsRemainJsonAndPreserveOmittedCount() {
+        val targets = (1..500).associate { "example.$it" to "stopped" } + ("<batch>" to "expired")
+        val state = ModuleProtocol.ModuleState(commandResults = mapOf("1" to ModuleProtocol.batchReceipt(targets)),
+            flows = listOf("x".repeat(20000)))
+        val receipt = ModuleProtocol.ModuleState.fromJson(state.toTransportJson(16384))!!.commandResults.getValue("1")
+        assertTrue(receipt.toByteArray().size <= 512)
+        val parsed = JSONObject(receipt)
+        assertEquals("expired", parsed.getString("<batch>"))
+        assertEquals(500, parsed.length() - 2 + parsed.getInt("<omitted>"))
+    }
+
+    @Test fun onlyNewCompleteEventsAreReturned() {
+        val a = ModuleProtocol.Event(1, 2, "a", "manual")
+        val b = a.copy(id = 2)
+        assertEquals(listOf(b), ModuleProtocol.Event.listFromJsonLines("${a.toJson()}\n${b.toJson()}\n{", 1))
     }
 }

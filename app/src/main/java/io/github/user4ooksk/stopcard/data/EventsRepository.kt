@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import io.github.user4ooksk.stopcard.data.db.EventDao
 import io.github.user4ooksk.stopcard.data.db.EventEntity
-import io.github.user4ooksk.stopcard.data.db.PackageCount
 import io.github.user4ooksk.stopcard.model.StopEvent
 import io.github.user4ooksk.stopcard.model.StopReason
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
@@ -45,14 +44,10 @@ class EventsRepository internal constructor(
     fun forPackage(packageName: String, limit: Int): Flow<List<StopEvent>> =
         dao.observeForPackage(packageName, limit).map { list -> list.map { it.toModel() } }
 
-    /** Number of real stops per package since [time]. */
-    fun countsSince(time: Long): Flow<Map<String, PackageCount>> =
-        dao.observeCounts(time).map { list -> list.associateBy { it.packageName } }
-
     fun observeStopCountForPackage(packageName: String, since: Long): Flow<Int> =
         dao.observeStopCountForPackage(packageName, since)
 
-    suspend fun add(events: List<ModuleProtocol.Event>) {
+    internal suspend fun add(events: List<ModuleProtocol.Event>) {
         val revision = clearRevision.get()
         mutations.withLock { if (revision == clearRevision.get()) insertFresh(events) }
     }
@@ -68,11 +63,11 @@ class EventsRepository internal constructor(
         val fresh = events.filter { it.id > cleared }
         if (fresh.isEmpty()) return
         dao.insert(fresh.map {
-            EventEntity(it.id, it.time, it.packageName, it.reason, 0, it.detail)
+            EventEntity(it.id, it.time, it.packageName, it.reason, it.detail)
         })
     }
 
-    suspend fun latestId(): Long = mutations.withLock { latestIdLocked() }
+    internal suspend fun latestId(): Long = mutations.withLock { latestIdLocked() }
 
     private suspend fun latestIdLocked(): Long = maxOf(dao.maxId() ?: 0, readCutoff())
 
@@ -81,7 +76,7 @@ class EventsRepository internal constructor(
         dao.trimTo(MAX_EVENTS)
     }
 
-    suspend fun clear() = clear(upTo = 0)
+    internal suspend fun clear() = clear(upTo = 0)
 
     internal suspend fun clear(upTo: Long) {
         mutations.withLock {

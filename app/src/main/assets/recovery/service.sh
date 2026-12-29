@@ -1,10 +1,5 @@
 #!/system/bin/sh
 # KernelSU/Magisk late_start service.
-MODDIR=${0%/*}
-SC_LIBRARY_ONLY=1
-. "$MODDIR/disable.sh"
-sc_init && sc_lock_file monitor.lock || exit 1
-
 sc_tick() {
     sc_read_boot_record
     SC_NOW=$(sc_uptime) || return 1
@@ -43,7 +38,7 @@ sc_tick() {
     if [ "$SC_CLEAN" = 0 ]; then sc_try_rearm || true; fi
     SC_STATUS=watching
     if [ -e ./emergency_disabled ]; then SC_STATUS=paused; fi
-    printf '{"protocol":2,"boot":"%s","elapsed":%s,"status":"%s","failures":%s,"pid":%s}\n' \
+    printf '{"protocol":3,"boot":"%s","elapsed":%s,"status":"%s","failures":%s,"pid":%s}\n' \
         "$SC_BOOT" "$((SC_NOW * 1000))" "$SC_STATUS" "$SC_FAILURES" "$SC_PID" |
         sc_atomic ./recovery.json .root 0640 0:1000
 }
@@ -65,4 +60,10 @@ sc_monitor() {
     done
 }
 
-sc_monitor < "$SC_ROOT/monitor.lock"
+if [ "${SC_LIBRARY_ONLY:-0}" != 1 ]; then
+    MODDIR=${0%/*}
+    SC_LIBRARY_ONLY=1
+    . "$MODDIR/disable.sh" || exit 1
+    sc_init && sc_lock_file monitor.lock || exit 1
+    sc_monitor < "$SC_ROOT/monitor.lock"
+fi

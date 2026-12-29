@@ -64,6 +64,10 @@ object ModuleRuntime : FrameworkCallbacks {
     private var lastConfigReadAt = -10_000L
     private var lastConfigText: String? = null
     private var acceptedConfig: ModuleProtocol.Config? = null
+    private var configuredFor: ModuleProtocol.Config? = null
+    private var configuredFacts: SystemFactSnapshot? = null
+    private var invalidAtGeneration = -1L
+    private var lastRecoveryAt = -1_000L
     private var runningBaseline = false
     private var runningSampleOk = false
     private var stoppedSeeded = false
@@ -77,7 +81,6 @@ object ModuleRuntime : FrameworkCallbacks {
     private val epochSerial = java.util.concurrent.atomic.AtomicLong()
     private val processEpochFloor = java.util.concurrent.atomic.AtomicLong()
     private val wakeRelations = WakeRelations()
-    private var world: WorldSnapshot? = null
     private var readFailures = 0
     private var roleObserver: Any? = null
     private var roleObserverReady = false
@@ -93,17 +96,32 @@ object ModuleRuntime : FrameworkCallbacks {
 
     @Synchronized fun attach(loader: ClassLoader) {
         if (attached) return
-        attached = true
         boot = runCatching { File("/proc/sys/kernel/random/boot_id").readText().trim() }.getOrDefault("")
         // The independent recovery marker is read before any enforcement hook is installed.
-        emergencyReason = store.emergencyReason()
-        paused = emergencyReason != null || store.paused()
+        refreshPause()
         adapter = FrameworkAdapter(loader, boot, this)
-        if (!paused && boot.isNotBlank()) adapter.captureServices()
-        val worker = HandlerThread("stop-card-control").apply { start() }
+        val worker = HandlerThread("stop-card-control")
+        try {
+            worker.start()
+            handler = newHandler(worker)
+            diagnostics.starting(boot)
+            if (!paused && boot.isNotBlank()) adapter.captureServices()
+            check(handler!!.post(loop))
+            attached = true
+        } catch (error: Throwable) {
+            paused = true
+            control.withdraw()
+            handler = null
+            queuedWake.set(false)
+            runCatching { worker.quit() }
+            throw error
+        }
+    }
+
+    private fun newHandler(worker: HandlerThread): Handler {
         // All messages on this Looper belong to the module, including platform-delivered
         // package/settings/network callbacks and command receipts, not only the tick runnable.
-        handler = object : Handler(worker.looper) {
+        return object : Handler(worker.looper) {
             override fun dispatchMessage(msg: Message) {
                 guardModule({ error ->
                     try { controlFailed(error) }
@@ -115,19 +133,20 @@ object ModuleRuntime : FrameworkCallbacks {
                 }) { super.dispatchMessage(msg) }
             }
         }
-        diagnostics.starting(boot)
-        handler!!.post(loop)
+    }
+
+    private val wakeTask = Runnable {
+        queuedWake.set(false)
+        val h = handler ?: return@Runnable
+        h.removeCallbacks(loop)
+        h.post(loop)
     }
 
     override fun wake() {
         val h = handler ?: return
         guardModule({ error -> queuedWake.set(false); controlFailed(error) }) {
             if (queuedWake.compareAndSet(false, true)) {
-                if (!h.post {
-                    queuedWake.set(false)
-                    h.removeCallbacks(loop)
-                    h.post(loop)
-                }) queuedWake.set(false)
+                if (!h.post(wakeTask)) queuedWake.set(false)
             }
         }
     }
@@ -182,12 +201,12 @@ object ModuleRuntime : FrameworkCallbacks {
             context = ctx
             systemFacts = SystemFacts(ctx)
         }
-        if (controlObserver == null || !factObserversReady && now() - lastWatchAttempt >= 30_000) watchChanges(context!!)
+        if (!factObserversReady && now() - lastWatchAttempt >= 30_000) watchChanges(context!!)
         if (!roleObserverReady && now() - lastRoleAttempt >= 30_000) watchRoles(context!!)
         watchCommandDir()
         refreshPause()
         if (!configFresh || controlObserver == null || current == null || now() - lastConfigReadAt >= 5_000) {
-            readConfig()
+            if (current != null || control.config.begin() != invalidAtGeneration || now() - lastConfigReadAt >= 1_000) readConfig()
         }
         runCatching { refreshRecovery() }.onFailure { diagnostics.recovery = "unavailable" }
         // Persisted primary-user recent tasks and CE package state are loaded on user unlock.
@@ -243,10 +262,9 @@ object ModuleRuntime : FrameworkCallbacks {
             return
         }
         if (lastError?.startsWith("task:") == true) lastError = null
-        world = latest
         policy.reconcile(latest)
         if (!stoppedSeeded && runningBaseline && runningSampleOk) {
-            facts?.stoppedPackages?.let(policy::seedStopped)
+            policy.seedStopped(checkNotNull(systemFacts).stoppedPackages())
             stoppedSeeded = true
         }
         adapter.reconcileOperations(policy.operationTokens())
@@ -263,9 +281,13 @@ object ModuleRuntime : FrameworkCallbacks {
 
     private fun updatePriorities() {
         val old = protectedPriorities
-        val views = policy.views().filter { it.cards > 0 && it.state in setOf("card", "visible") }
-        val sessions = views.associate { it.app to it.lastActiveAt }
         val enabled = enforcing() && current?.extraKeepAlive == true && priorityHooksReady()
+        if (!enabled && old.isEmpty() && priorityRefreshPending.isEmpty() && !priorityFaulted) {
+            prioritySessions = emptyMap()
+            return
+        }
+        val views = if (enabled) policy.views().filter { it.cards > 0 && (it.state == "card" || it.state == "visible") } else emptyList()
+        val sessions = views.associate { it.app to it.lastActiveAt }
         var next = if (enabled) old.filterValues(::validPriority) else emptyMap()
         try {
             if (enabled && (sessions != prioritySessions || now() - prioritySampleAt >= 5_000)) {
@@ -311,7 +333,7 @@ object ModuleRuntime : FrameworkCallbacks {
         }
     }
 
-    private fun priorityHooksReady() = !priorityFaulted && adapter.installed("extra_keep_alive") && adapter.installed("cached_retention")
+    private fun priorityHooksReady() = !priorityFaulted && KeepAlivePolicy.hooksReady(adapter::installed)
     private fun validPriority(grant: PriorityGrant): Boolean = facts?.apps?.get(grant.process.app.packageName) == grant.process.app &&
         processEpoch(grant.process.pid) == grant.process.epoch && policy.hasCard(grant.process.app)
 
@@ -329,6 +351,7 @@ object ModuleRuntime : FrameworkCallbacks {
             current = null
             lastConfigText = null
             control.invalidateConfig()
+            invalidAtGeneration = reading + 1
             policy.unknown()
             lastError = if (text == null) "configuration_missing" else "configuration_invalid"
             return
@@ -338,6 +361,7 @@ object ModuleRuntime : FrameworkCallbacks {
                 (parsed.configGeneration == previous.configGeneration && parsed != previous))) {
             current = null
             control.invalidateConfig()
+            invalidAtGeneration = reading + 1
             policy.unknown()
             lastError = "configuration_stale"
             return
@@ -353,6 +377,7 @@ object ModuleRuntime : FrameworkCallbacks {
     private fun configure() {
         val c = current ?: return
         val inventory = facts ?: return
+        if (configuredFor === c && configuredFacts === inventory) return
         policy.configure(AccessRule(
             enabled = c.enabled,
             observe = c.observeOnly || !channelReady,
@@ -363,13 +388,20 @@ object ModuleRuntime : FrameworkCallbacks {
             exceptions = c.exceptionIdentities.filterTo(HashSet()) { inventory.apps[it.packageName] == it },
             essential = inventory.essential,
         ))
+        configuredFor = c
+        configuredFacts = inventory
     }
 
     private fun refreshFacts() {
         val reading = control.facts.begin()
         val inventory = systemFacts?.read() ?: return
         if (control.facts.begin() != reading) return
-        if (facts != null && facts != inventory) control.withdraw()
+        if (facts == inventory) {
+            lastInventoryAt = now()
+            control.facts.complete(reading)
+            return
+        }
+        if (facts != null) control.withdraw()
         channelReady = BuildConfig.MODULE_SIGNER_SHA256.isNotEmpty() &&
             inventory.apps[SELF]?.let { it.userId == 0 && it.uid >= 10000 && it.signer == BuildConfig.MODULE_SIGNER_SHA256 } == true
         facts = inventory
@@ -381,17 +413,17 @@ object ModuleRuntime : FrameworkCallbacks {
     }
 
     private fun refreshRecovery() {
+        val elapsed = now()
+        if (elapsed - lastRecoveryAt < 1_000) return
+        lastRecoveryAt = elapsed
         val text = store.control(ModuleProtocol.RECOVERY_STATE, 16 * 1024)
         val state = text?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val watching = state != null && state.optInt("protocol") == ModuleProtocol.VERSION && state.optString("boot") == boot && state.optString("status") == "watching" &&
-            now() - state.optLong("elapsed", -60_000) in 0..20_000
+        val watching = state != null && state.opt("protocol") == ModuleProtocol.VERSION && state.optString("boot") == boot && state.optString("status") == "watching" &&
+            elapsed - state.optLong("elapsed", -60_000) in 0..20_000
         diagnostics.recovery = if (watching) "watching" else if (text == null) "not_installed" else "stale_or_paused"
     }
 
-    private fun coreHooksReady(): Boolean {
-        val hooks = adapter.report()
-        return CORE.all { hooks[it]?.status == "installed" }
-    }
+    private fun coreHooksReady() = CORE.all(adapter::installed)
     private fun enforcing(): Boolean = now() - lastProgress in 0..5_000 && configFresh && factsFresh && ready && !paused &&
         channelReady && current?.let { it.enabled && !it.observeOnly } == true
 
@@ -418,17 +450,16 @@ object ModuleRuntime : FrameworkCallbacks {
             if (command == null && ticket.reason == "unlicensed_running") {
                 val liveAdjs = adapter.runningProcessAdjs()
                 val liveNotifications = adapter.refreshActiveNotificationPackages()
-                val adj = liveAdjs[ticket.app.packageName]
-                if (liveNotifications == null || ticket.app.packageName in liveNotifications ||
-                    adj == null || adj !in PermissionPolicy.CACHED_MIN_ADJ..PermissionPolicy.CACHED_MAX_ADJ) {
-                    policy.updateProcessStates(liveAdjs, liveNotifications, baseline = false)
-                    return "canceled"
-                }
+                if (!policy.recheckIdleGroup(ticket, group, liveAdjs, liveNotifications)) return "canceled"
             }
-            if (ticket.app.uid < 10000 || !policy.valid(ticket, group)) {
-                policy.completed(ticket, false, false)
-                store.event(ticket.app.packageName, "blocked", "shared_uid_or_role")
-                return "protected"
+            when (policy.checkStop(ticket, group)) {
+                PermissionPolicy.StopCheck.CANCELED -> return "canceled"
+                PermissionPolicy.StopCheck.PROTECTED -> {
+                    policy.completed(ticket, false, false)
+                    store.event(ticket.app.packageName, "blocked", "shared_uid_or_role")
+                    return "protected"
+                }
+                PermissionPolicy.StopCheck.VALID -> Unit
             }
             inFlight.set(InFlight(ticket, command))
             val committed = try { adapter.forceStop(ticket) } finally { inFlight.remove() }
@@ -437,7 +468,7 @@ object ModuleRuntime : FrameworkCallbacks {
             // no additional notification clear is queued against it here.
             policy.completed(ticket, true, false)
             diagnostics.stops++
-            store.event(ticket.app.packageName, if (ticket.reason in setOf("card_removed", "user_closed")) "card_removed" else ticket.reason, "force_stopped")
+            store.event(ticket.app.packageName, if (ticket.reason == "user_closed") "card_removed" else ticket.reason, "force_stopped")
             return "stopped"
         } catch (e: Throwable) {
             policy.completed(ticket, false, false)
@@ -450,7 +481,6 @@ object ModuleRuntime : FrameworkCallbacks {
         val ticket = attempt.ticket
         ticket.app.packageName == packageName && current?.configGeneration == ticket.configGeneration && enforcing() &&
             (attempt.command == null || commandIssue(attempt.command) == null) &&
-            (attempt.command?.stopAll != true || policy.hasCard(ticket.app)) &&
             facts?.groups?.get(ticket.app.uid)?.let { group -> policy.valid(ticket, group) } == true && enforcing()
     } == true
 
@@ -519,7 +549,7 @@ object ModuleRuntime : FrameworkCallbacks {
         val caller = callerPackage?.let { facts?.apps?.get(it) }?.takeIf { it.uid == sourceUid && it.userId == 0 }
         // Track native bindings even while paused, so resume retains live system callbacks.
         val platformCaller = caller?.packageName == "android" && caller.uid == 1000
-        val binding = systemEntry == SystemEntry.BINDING && ready && factsFresh &&
+        val binding = (systemEntry == SystemEntry.VPN_BINDING || systemEntry == SystemEntry.SYSTEM_BINDING) && ready && factsFresh &&
             (caller?.packageName == "com.android.systemui" || platformCaller)
         val widget = systemEntry == SystemEntry.WIDGET_BROADCAST && platformCaller && target.kind == EntryKind.BROADCAST
         if (userId == 0 && caller != null && (binding || widget) && facts?.essential?.get(target.packageName)?.contains("system_package") != true) {
@@ -532,14 +562,14 @@ object ModuleRuntime : FrameworkCallbacks {
             }
             // A widget or VPN can become active immediately before its first callback/bind.
             // Refresh its role before restricting startup dependencies.
-            if (widget || caller.packageName == "android" && facts?.essential?.containsKey(target.packageName) != true)
+            if (systemEntry.refreshRoles(facts?.essential?.containsKey(target.packageName) == true))
                 systemRolesChanged()
         }
         if (!ready || !factsFresh || paused) return EntryDecision(true, "initializing_or_paused")
         var result = policy.entry(userId, target, caller = caller)
-        if (userId == 0 && result.reason != "essential" && caller != null && operationCaller(caller.uid) && target.kind in setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER, EntryKind.BROADCAST)) {
+        if (userId == 0 && result.reason != "essential" && caller != null && operationCaller(caller.uid) && target.kind in FLOW_KINDS) {
             val systemDependency = caller.packageName == target.packageName && policy.systemBound(caller) &&
-                target.kind in setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER)
+                target.kind != EntryKind.BROADCAST
             val flow = policy.flowFor(caller.packageName)
             if ((policy.hasSession(caller) || systemDependency || observed) &&
                     (caller.packageName != target.packageName || flow != null || systemDependency)) {
@@ -550,8 +580,8 @@ object ModuleRuntime : FrameworkCallbacks {
                         return EntryDecision(true, "operation_tracking_unknown")
                     }
                 }
+                result = policy.entry(userId, target, caller = caller)
             }
-            result = policy.entry(userId, target, caller = caller)
         }
         if (result.allow && result.reason == "caller_unknown_or_system" && policy.isRestricted(target.packageName)) {
             policy.reviewLater(target.packageName)
@@ -617,6 +647,8 @@ object ModuleRuntime : FrameworkCallbacks {
         wake()
     }
 
+    override fun hasPriorities() = protectedPriorities.isNotEmpty()
+
     override fun priority(pid: Int, uid: Int, nativeAdj: Int): Int {
         if (nativeAdj !in 900..999 || !enforcing() || current?.extraKeepAlive != true ||
             now() - prioritySampleAt !in 0..10_000 || !priorityHooksReady()) return nativeAdj
@@ -647,12 +679,12 @@ object ModuleRuntime : FrameworkCallbacks {
         if (processName.isBlank() || hosting != ProcessHosting.BACKGROUND)
             return EntryDecision(true, "unknown_hosting")
         // A native process can host several packages. One permitted member prevents a partial veto.
-        if (policy.sharedUidProtected(identity, inventory.groups[uid].orEmpty()))
+        if (policy.sharedUidBlocksEntry(identity, inventory.groups[uid].orEmpty()))
             return EntryDecision(true, "shared_uid_protected")
         return entry(identity.userId, CallTarget(packageName, component, EntryKind.PROCESS), sourceUid, sourcePackage)
     }
 
-    override fun processStarted(packageName: String, uid: Int, pid: Int) {
+    override fun processStarted(packageName: String, uid: Int) {
         if (uid / 100000 != 0) return
         val review = ready
         fun observedStart() {
@@ -677,12 +709,11 @@ object ModuleRuntime : FrameworkCallbacks {
                 store.clearEvents { success -> handler?.post { commandResults[id] = if (success) "cleared" else "failed" } }
             }
             else {
-                val targets = if (command.stopAll) command.identities.map { it.packageName } else command.stop
+                refreshStopControl()
                 val identities = command.identities.associateBy { it.packageName }
                 val outcomes = LinkedHashMap<String, String>()
-                for (pkg in targets.distinct().take(512)) {
-                    refreshStopControl()
-                    val issue = commandIssue(command)
+                for (pkg in command.stop.distinct()) {
+                    val issue = batchIssue(command)
                     if (issue != null) {
                         outcomes["<batch>"] = issue
                         break
@@ -693,16 +724,15 @@ object ModuleRuntime : FrameworkCallbacks {
                         identity == null || facts?.apps?.get(pkg) != identity -> "installation_changed"
                         ticket == null -> "protected"
                         ticket.app != identity -> "installation_changed"
-                        command.stopAll && policy.views().none { it.app == identity && it.cards > 0 } -> "card_changed"
                         else -> execute(ticket, command)
                     }
-                    val remainingIssue = commandIssue(command)
+                    val remainingIssue = batchIssue(command)
                     if (remainingIssue != null) {
                         outcomes["<batch>"] = remainingIssue
                         break
                     }
                 }
-                commandResults[id] = ModuleDiagnostics.batchReceipt(outcomes)
+                commandResults[id] = ModuleProtocol.batchReceipt(outcomes)
             }
             file.delete()
             while (commandResults.size > 64) commandResults.remove(commandResults.keys.first())
@@ -715,10 +745,24 @@ object ModuleRuntime : FrameworkCallbacks {
         refreshPause()
     }
 
+    private fun batchIssue(command: ModuleProtocol.Command): String? = try {
+        if (!configFresh || !store.configUnchanged()) {
+            readConfig()
+            configure()
+        }
+        refreshPause()
+        commandIssue(command)
+    } catch (failure: Throwable) {
+        // Preserve partial receipts and never resubmit completed targets after an I/O failure.
+        control.invalidateConfig()
+        controlFailed(failure)
+        "configuration_missing"
+    }
+
     private fun refreshPause() {
         val pauseGeneration = control.beginTick()
-        emergencyReason = store.emergencyReason()
-        val diskPaused = emergencyReason != null || store.paused()
+        val (diskPaused, emergency) = store.pauseState()
+        emergencyReason = emergency
         if (diskPaused || control.beginTick() == pauseGeneration) {
             paused = diskPaused
             policy.pause(diskPaused)
@@ -733,6 +777,7 @@ object ModuleRuntime : FrameworkCallbacks {
     }
 
     private fun state(elapsed: Long) {
+        if (!diagnostics.shouldSampleState(elapsed)) return
         diagnostics.state(
             elapsed = elapsed,
             boot = boot,
@@ -743,7 +788,6 @@ object ModuleRuntime : FrameworkCallbacks {
             channelReady = channelReady,
             lastError = lastError,
             emergency = emergencyReason,
-            world = world,
             factsFresh = factsFresh,
             facts = facts,
             runningSampleOk = runningSampleOk,
@@ -814,13 +858,13 @@ object ModuleRuntime : FrameworkCallbacks {
             controlObserver = null
             lastError = "control_observer:${it.javaClass.simpleName}"
         }
-        val packages = IntentFilter().apply {
-            addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
-            addAction(Intent.ACTION_PACKAGE_REPLACED); addAction(Intent.ACTION_PACKAGE_CHANGED)
-            addDataScheme("package")
-        }
         runCatching {
             if (!packageWatchReady) {
+                val packages = IntentFilter().apply {
+                    addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
+                    addAction(Intent.ACTION_PACKAGE_REPLACED); addAction(Intent.ACTION_PACKAGE_CHANGED)
+                    addDataScheme("package")
+                }
                 ctx.registerReceiver(object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) { dirty() } }, packages, null, h)
                 packageWatchReady = true
             }
@@ -832,28 +876,37 @@ object ModuleRuntime : FrameworkCallbacks {
                 unlockWatchReady = true
             }
         }.onFailure { lastError = "unlock_observer:${it.javaClass.simpleName}" }
-        val settings = object : ContentObserver(h) { override fun onChange(selfChange: Boolean) { dirty() } }
+        var settings: ContentObserver? = null
         for (setting in SystemFacts.WATCHED_SETTINGS) runCatching {
             if (setting !in watchedSettings) {
-                ctx.contentResolver.registerContentObserver(Settings.Secure.getUriFor(setting), false, settings)
+                if (settings == null) settings = object : ContentObserver(h) { override fun onChange(selfChange: Boolean) { dirty() } }
+                ctx.contentResolver.registerContentObserver(Settings.Secure.getUriFor(setting), false, checkNotNull(settings))
                 watchedSettings += setting
             }
         }.onFailure { lastError = "settings_observer:${it.javaClass.simpleName}" }
         runCatching {
             if (networkWatchReady) return@runCatching
-            val networks = ctx.getSystemService(ConnectivityManager::class.java) ?: error("No network service")
-            networks.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN).removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
-            object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) { dirty() }
-                override fun onLost(network: Network) { dirty() }
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { dirty() }
-            }, h)
+            registerVpnObserver(ctx, h, ::dirty)
             networkWatchReady = true
         }.onFailure { lastError = "network_observer:${it.javaClass.simpleName}" }
         if (factObserversReady && lastError?.let {
             it.startsWith("control_observer:") || it.startsWith("package_observer:") ||
                 it.startsWith("unlock_observer:") || it.startsWith("settings_observer:") || it.startsWith("network_observer:")
         } == true) lastError = null
+    }
+
+    // This callback runs with system_server's UID and system context, outside the controller APK.
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun registerVpnObserver(ctx: Context, handler: Handler, dirty: () -> Unit) {
+        check(android.os.Process.myUid() == 1000)
+        val networks = ctx.getSystemService(ConnectivityManager::class.java) ?: error("No network service")
+        val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        networks.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { dirty() }
+            override fun onLost(network: Network) { dirty() }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { dirty() }
+        }, handler)
     }
 
     private fun userUnlocked(ctx: Context): Boolean =
@@ -906,8 +959,7 @@ object ModuleRuntime : FrameworkCallbacks {
     private fun logLimited(pkg: String, reason: String, detail: String) {
         val key = "$pkg:$reason:${detail.substringBefore(':')}"
         val at = now()
-        val previous = eventTimes.put(key, at)
-        if (previous == null || at - previous > 1_000) store.event(pkg, reason, detail)
+        if (eventTimes.allowEvent(key, at)) store.event(pkg, reason, detail)
         if (eventTimes.size > 4_096) eventTimes.clear()
     }
     private fun rootCause(error: Throwable): Throwable = error.cause?.let { rootCause(it) } ?: error
@@ -915,5 +967,17 @@ object ModuleRuntime : FrameworkCallbacks {
     private fun now() = SystemClock.elapsedRealtime()
     private const val SELF = "io.github.user4ooksk.stopcard"
     private val OBSERVER_LOST = FileObserver.DELETE_SELF or FileObserver.MOVE_SELF
-    private val CORE = setOf("task_add", "task_remove", "user_task_close", "activity", "window_true", "force_stop")
+    private val FLOW_KINDS = setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER, EntryKind.BROADCAST)
+    private val CORE = setOf("task_add", "task_remove", "user_task_close", "activity", "window_true", "force_stop", "force_stop_commit")
+}
+
+internal fun ConcurrentHashMap<String, Long>.allowEvent(key: String, at: Long): Boolean {
+    var emit = false
+    compute(key) { _, previous ->
+        if (previous == null || at - previous >= 1_000) {
+            emit = true
+            at
+        } else previous
+    }
+    return emit
 }

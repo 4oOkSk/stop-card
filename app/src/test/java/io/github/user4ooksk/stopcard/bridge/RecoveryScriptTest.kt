@@ -21,7 +21,7 @@ class RecoveryScriptTest {
     private val ledger get() = File(recovery, "boot-attempt")
 
     @Before fun prepare() {
-        assumeTrue(System.getProperty("os.name").contains("Linux"))
+        assumeTrue(System.getProperty("os.name").orEmpty().contains("Linux"))
         val flock = ProcessBuilder("sh", "-c", "command -v flock").start()
         assumeTrue(flock.waitFor(5, TimeUnit.SECONDS) && flock.exitValue() == 0)
         assets = sequenceOf(File("src/main/assets/recovery"), File("app/src/main/assets/recovery")).first { it.isDirectory }
@@ -37,6 +37,7 @@ class RecoveryScriptTest {
         File(proc, "3232/stat").writeText("3232 (system server)) S ${List(18) { "0" }.joinToString(" ")} 42\n")
         stub("pidof", "printf '3232\\n'")
         stub("chown", "exit 0")
+        stub("getprop", "exit 0")
         stub("stat", "mode=\$(/usr/bin/stat -c '%a' \"\$3\") || exit 1\nprintf '0:0:%s\\n' \"\$mode\"")
     }
 
@@ -153,5 +154,76 @@ class RecoveryScriptTest {
         }
         process.inputStream.close()
         return process.exitValue()
+    }
+
+    private fun tick(): org.json.JSONObject {
+        val driver = File(assets, "service.sh")
+        val command = """
+            SC_LIBRARY_ONLY=1
+            . '${File(assets, "disable.sh").absolutePath}'
+            . '${driver.absolutePath}'
+            sc_init && sc_locked sc_tick
+        """.trimIndent()
+        val process = ProcessBuilder("sh", "-c", command).redirectErrorStream(true).apply {
+            environment()["PATH"] = "${bin.path}:${System.getenv("PATH")}"
+            environment()["SC_DIR"] = state.path
+            environment()["SC_ROOT"] = recovery.path
+            environment()["SC_PROC"] = proc.path
+        }.start()
+        assertEquals(0, finish(process))
+        return org.json.JSONObject(File(state, "recovery.json").readText()).also { assertEquals(3, it.getInt("protocol")) }
+    }
+
+    @Test fun healthyTickRecordsAgentIdentity() {
+        state.mkdirs()
+        heartbeat("ready", "119900")
+        assertEquals("watching", tick().getString("status"))
+        assertEquals("boot-a 0 1 0 3232 42 0 119900", ledger.readText().trim())
+    }
+
+    @Test fun failedHeartbeatDisablesImmediately() {
+        state.mkdirs()
+        heartbeat("failed", "119900")
+        assertEquals("paused", tick().getString("status"))
+        assertEquals("repeated_agent_control_failure", marker.readLines().first())
+    }
+
+    @Test fun staleHeartbeatOnlyDisablesAfterAgentSeen() {
+        tick()
+        assertFalse(marker.exists())
+        heartbeat("ready", "120000")
+        tick()
+        File(proc, "uptime").writeText("166.00 0\n")
+        tick()
+        assertEquals("agent_heartbeat_stale", marker.readLines().first())
+    }
+
+    @Test fun repeatedServerRestartDisables() {
+        assertEquals(0, earlyBoot())
+        ledger.writeText("boot-a 0 0 1 3232 41 100 0\n")
+        assertEquals(2, tick().getInt("failures"))
+        assertEquals("repeated_system_server_failure", marker.readLines().first())
+    }
+
+    @Test fun cleanShutdownSkipsFaultsAndRearm() {
+        assertEquals(0, earlyBoot())
+        stub("getprop", "echo shutdown")
+        ledger.writeText("boot-a 0 0 1 3232 41 100 0\n")
+        state.mkdirs()
+        heartbeat("failed", "120000")
+        assertEquals(1, tick().getInt("failures"))
+        assertFalse(marker.exists())
+        assertTrue(ledger.readText().startsWith("boot-a 1 "))
+    }
+
+    @Test fun tickRearmsOnlyAnExplicitRequestIncludingLegacyLock() {
+        assertEquals(0, disable())
+        marker.writeText("old_lock\n")
+        heartbeat("paused", "120000")
+        assertEquals("paused", tick().getString("status"))
+        assertEquals(0, disable("--request-rearm", "legacy"))
+        assertEquals("watching", tick().getString("status"))
+        assertFalse(marker.exists())
+        assertFalse(request.exists())
     }
 }

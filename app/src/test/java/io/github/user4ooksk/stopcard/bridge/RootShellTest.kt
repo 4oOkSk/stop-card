@@ -27,7 +27,7 @@ class RootShellTest {
 
     @Before
     fun prepare() {
-        assumeTrue(System.getProperty("os.name").contains("Linux"))
+        assumeTrue(System.getProperty("os.name").orEmpty().contains("Linux"))
         flock = ProcessBuilder("sh", "-c", "command -v flock").start()
             .inputStream.bufferedReader().use { it.readText().trim() }
         assumeTrue(flock.startsWith("/") && File(flock).canExecute())
@@ -58,7 +58,7 @@ class RootShellTest {
 
     @Test
     fun `initial configuration uses fd only and works when descriptor nine is lost`() {
-        config.parentFile.mkdirs()
+        checkNotNull(config.parentFile).mkdirs()
         val old = shell("exec 9> '${File(folder.root, "old.lock").path}'; flock -n 9")
         old.outputStream.close()
         val failure = finish(old)
@@ -75,7 +75,7 @@ class RootShellTest {
         assertEquals(text, config.readText())
         assertTrue(File(config.parentFile, ".root/config.lock").isFile)
         assertPrivateDirectory()
-        assertTrue(config.parentFile.listFiles()!!.none { it.name.endsWith(".tmp") })
+        assertTrue(checkNotNull(config.parentFile).listFiles()!!.none { it.name.endsWith(".tmp") })
     }
 
     @Test
@@ -148,12 +148,12 @@ class RootShellTest {
         }
         assertEquals(0, first.exitValue())
         assertEquals("first", config.readText())
-        assertFalse(config.parentFile.listFiles()!!.any { it.name.endsWith(".tmp") })
+        assertFalse(checkNotNull(config.parentFile).listFiles()!!.any { it.name.endsWith(".tmp") })
     }
 
     @Test
     fun `shared legacy lock is ignored and symlink target is refused`() {
-        config.parentFile.mkdir()
+        checkNotNull(config.parentFile).mkdir()
         val external = folder.newFile("untouched").apply { writeText("untouched") }
         Files.createSymbolicLink(File(config.parentFile, "config.lock").toPath(), external.toPath())
         Files.createSymbolicLink(config.toPath(), external.toPath())
@@ -167,12 +167,12 @@ class RootShellTest {
     @Test
     fun `symbolic parent and unsuitable root staging directory are refused`() {
         val external = folder.newFolder("external")
-        Files.createSymbolicLink(config.parentFile.toPath(), external.toPath())
+        Files.createSymbolicLink(checkNotNull(config.parentFile).toPath(), external.toPath())
         assertEquals(73, write("first", null).first)
         assertTrue(external.listFiles()!!.isEmpty())
 
-        Files.delete(config.parentFile.toPath())
-        config.parentFile.mkdir()
+        Files.delete(checkNotNull(config.parentFile).toPath())
+        checkNotNull(config.parentFile).mkdir()
         val stage = File(config.parentFile, ".root")
         Files.createSymbolicLink(stage.toPath(), external.toPath())
         assertEquals(73, write("first", null).first)
@@ -257,5 +257,53 @@ class RootShellTest {
             error("Shell command did not finish")
         }
         return process.exitValue() to process.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    @Test fun stateAndAgentShareOneBoundedShellAndRejectLinks() = runBlocking {
+        val dir = folder.newFolder("shared")
+        val file = File(dir, "state.json")
+        var shells = 0
+        val local = RootShell { script ->
+            shells++
+            shell(script.replace("/data/system/stop_card", dir.path).replace("/data/system", folder.root.path)
+                .replace("pidof system_server", "echo 123").replace("cat /proc/sys/kernel/random/boot_id", "echo boot"))
+        }
+        assertEquals(RootShell.FileRead.Missing, local.readState())
+        file.writeText("{}")
+        assertEquals(RootShell.FileRead.Content("{}", "boot", 123), local.readState())
+        assertEquals(2, shells)
+        file.writeText("a".repeat(512 * 1024 + 1))
+        assertTrue((local.readState() as RootShell.FileRead.Failed).result.truncated)
+        file.delete()
+        Files.createSymbolicLink(file.toPath(), folder.newFile("untrusted").toPath())
+        assertEquals(73, (local.readState() as RootShell.FileRead.Failed).result.code)
+    }
+
+    @Test fun installerRejectsSymbolicPathsAndUnsafeLocksBeforeStaging() {
+        val modules = folder.newFolder("modules")
+        val recovery = folder.newFolder("recovery")
+        val external = folder.newFolder("untrusted")
+        Files.setPosixFilePermissions(recovery.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        val script = recoveryInstallScript { "exit 0" }.replace("/data/adb/stop_card_recovery", recovery.path)
+            .replace("/data/adb/modules", modules.path).replace("/system/bin/sh", "/bin/sh")
+        fun rejected() {
+            assertEquals(1, finish(shell(script)).first)
+            assertTrue(modules.listFiles()!!.none { it.name.startsWith(".") })
+            assertTrue(external.listFiles()!!.isEmpty())
+        }
+        val lock = File(recovery, "install.lock")
+        Files.createSymbolicLink(lock.toPath(), external.toPath())
+        rejected()
+        lock.delete()
+        lock.createNewFile()
+        Files.setPosixFilePermissions(lock.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"))
+        rejected()
+        Files.setPosixFilePermissions(lock.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+        val module = File(modules, "stop_card_guard")
+        Files.createSymbolicLink(module.toPath(), external.toPath())
+        rejected()
+        module.delete()
+        Files.createSymbolicLink(File(recovery, "disable.sh").toPath(), external.toPath())
+        rejected()
     }
 }

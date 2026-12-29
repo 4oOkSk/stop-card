@@ -33,12 +33,13 @@ fun AppIcon(packageName: String, modifier: Modifier = Modifier, size: Dp = 40.dp
         return
     }
     val icons = LocalContext.current.graph.icons
-    val version by icons.version.collectAsStateWithLifecycle()
+    val version by remember(icons, packageName) { icons.version(packageName) }.collectAsStateWithLifecycle()
     val px = with(LocalDensity.current) { size.roundToPx() }
-    key(packageName, px) {
-        val bitmap by produceState(icons.cached(packageName, px), version) {
+    key(packageName, px, version) {
+        val cached = remember { icons.cached(packageName, px) }
+        val bitmap = cached ?: produceState<android.graphics.Bitmap?>(null, version) {
             value = icons.load(packageName, px)
-        }
+        }.value
         val image = remember(bitmap) { bitmap?.asImageBitmap() }
         if (image == null) placeholder() else Image(image, contentDescription = null, modifier = modifier.size(size))
     }

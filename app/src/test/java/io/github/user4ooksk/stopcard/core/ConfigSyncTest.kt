@@ -57,7 +57,7 @@ class ConfigSyncTest {
     @Test fun `resume waits for the target generation mode and pause together`() = runBlocking {
         val samples = ArrayDeque(listOf(agent(16), agent(17, observeOnly = true), agent(17, paused = false), agent(17)))
         var released = 0
-        val result = confirmAndResume(config, sample = { samples.removeFirst() }, resume = {
+        val result = confirmAndResume(config, sample = { if (released == 0) samples.removeFirst() else agent(17, paused = false).copy(ready = true) }, resume = {
             assertTrue(samples.isEmpty())
             assertEquals(17L, it.configGeneration)
             assertFalse(it.observeOnly)
@@ -71,4 +71,12 @@ class ConfigSyncTest {
 
     private fun agent(generation: Long, observeOnly: Boolean = false, paused: Boolean = true) =
         ModuleProtocol.ModuleState(configLoaded = true, configGeneration = generation, observeOnly = observeOnly, paused = paused)
+
+    @Test fun unpausedAgentMustBecomeReadyBeforeReportingApplied() = runBlocking {
+        var released = false
+        val result = confirmAndResume(config, timeoutMs = 100,
+            sample = { agent(17, paused = !released) }, resume = { released = true; true })
+        assertTrue(released)
+        assertEquals("配置已确认，等待模块就绪", (result as ControlResult.PendingConfirmation).message)
+    }
 }

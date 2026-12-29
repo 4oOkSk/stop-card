@@ -5,6 +5,7 @@ import android.service.quicksettings.TileService
 import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.data.SettingsRepository
 import io.github.user4ooksk.stopcard.graph
+import io.github.user4ooksk.stopcard.ui.Protection
 import io.github.user4ooksk.stopcard.model.ControlResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -16,7 +17,7 @@ class StopTileService : TileService() {
     private sealed interface Operation {
         data object Idle : Operation
         data object Working : Operation
-        data class Issue(val message: String) : Operation
+        data class Issue(val message: String, val at: Long) : Operation
     }
 
     private val operation = MutableStateFlow<Operation>(Operation.Idle)
@@ -24,6 +25,7 @@ class StopTileService : TileService() {
 
     override fun onStartListening() {
         listening?.cancel()
+        if (operation.value is Operation.Issue) operation.value = Operation.Idle
         graph.module.setTileListening(true)
         listening = graph.scope.launch(Dispatchers.Main) {
             combine(graph.settings.loadState, graph.module.state, graph.module.synchronization, operation, ::display)
@@ -49,11 +51,13 @@ class StopTileService : TileService() {
         graph.scope.launch(Dispatchers.Main) {
             operation.value = when (val result = graph.toggleProtection()) {
                 is ControlResult.Applied -> Operation.Idle
-                is ControlResult.Failed -> Operation.Issue(result.message)
-                is ControlResult.PendingConfirmation -> Operation.Issue(result.message)
+                is ControlResult.Failed -> Operation.Issue(result.message, currentHeartbeat())
+                is ControlResult.PendingConfirmation -> Operation.Issue(result.message, currentHeartbeat())
             }
         }
     }
+
+    private fun currentHeartbeat() = (graph.module.state.value as? ModuleClient.State.Connected)?.module?.heartbeatElapsed ?: -1
 
     private fun display(
         settings: SettingsRepository.LoadState,
@@ -64,20 +68,27 @@ class StopTileService : TileService() {
         val inactive = Tile.STATE_INACTIVE
         val unavailable = Tile.STATE_UNAVAILABLE
         if (action == Operation.Working) return unavailable to "正在切换"
-        if (action is Operation.Issue) return inactive to action.message
-        return when {
-            settings is SettingsRepository.LoadState.Failed -> unavailable to "设置读取失败"
-            settings !is SettingsRepository.LoadState.Loaded -> unavailable to "正在读取设置"
-            !settings.settings.onboarded -> unavailable to "等待配置"
-            state == ModuleClient.State.NoRoot -> unavailable to "需要 Root"
-            state is ModuleClient.State.Failed -> unavailable to "模块未就绪"
-            state !is ModuleClient.State.Connected -> inactive to "正在连接"
-            state.module.emergencyDisabled -> unavailable to "已锁定暂停"
-            state.module.paused || !settings.settings.protectionEnabled -> inactive to "已暂停"
-            sync.error != null || !state.module.ready -> inactive to "状态异常"
-            sync.pending -> inactive to "等待确认"
-            state.module.observeOnly -> inactive to "观察模式"
-            else -> Tile.STATE_ACTIVE to "卡片规则生效"
+        if (settings is SettingsRepository.LoadState.Failed) return unavailable to "设置读取失败"
+        if (settings !is SettingsRepository.LoadState.Loaded) return unavailable to "正在读取设置"
+        if (!settings.settings.onboarded) return unavailable to "等待配置"
+        val protection = Protection.of(settings.settings, state, sync)
+        if (action is Operation.Issue) {
+            if (state is ModuleClient.State.Connected && state.module.heartbeatElapsed != action.at &&
+                (protection.isActive || protection == Protection.Paused)) {
+                operation.compareAndSet(action, Operation.Idle)
+            } else if (protection !is Protection.EmergencyPaused) return inactive to action.message
+        }
+        return when (protection) {
+            Protection.RootMissing -> unavailable to "需要 Root"
+            is Protection.Failed -> unavailable to "模块未就绪"
+            Protection.Starting -> inactive to "正在连接"
+            is Protection.EmergencyPaused -> unavailable to "已锁定暂停"
+            Protection.Paused -> inactive to "已暂停"
+            is Protection.Degraded -> inactive to "状态异常"
+            is Protection.NotConfigured -> inactive to "等待配置"
+            Protection.Pending -> inactive to "等待确认"
+            Protection.Observe -> inactive to "观察模式"
+            Protection.Active -> Tile.STATE_ACTIVE to "卡片规则生效"
         }
     }
 }

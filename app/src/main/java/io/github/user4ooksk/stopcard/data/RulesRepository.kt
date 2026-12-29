@@ -44,7 +44,7 @@ class RulesRepository internal constructor(
 
     suspend fun all(): Map<String, AppRule> = dao.all().associate { it.packageName to it.toModel() }
 
-    suspend fun decide(packageNames: Collection<String>, mode: RuleMode): UndoBatch = mutations.withLock {
+    internal suspend fun decide(packageNames: Collection<String>, mode: RuleMode): UndoBatch = mutations.withLock {
         val names = packageNames.distinct()
         val existing = dao.all().associateBy { it.packageName }
         val apps = withContext(Dispatchers.IO) { names.mapNotNull(identity) }
@@ -92,7 +92,7 @@ class RulesRepository internal constructor(
         valid.size
     }
 
-    suspend fun setAllowed(packageName: String, allowed: Boolean) {
+    internal suspend fun setAllowed(packageName: String, allowed: Boolean) {
         decide(listOf(packageName), if (allowed) RuleMode.ALLOW else RuleMode.BLOCK)
     }
 
@@ -124,8 +124,7 @@ class RulesRepository internal constructor(
     }
 
     private fun AppKey.toEntity() = RuleEntity(
-        packageName, RuleMode.ALLOW.name, true, null, System.currentTimeMillis(),
-        userId, uid, installedAt, signer,
+        packageName, RuleMode.ALLOW.name, userId, uid, installedAt, signer,
     )
 
     private fun RuleEntity.toModel() = AppRule(

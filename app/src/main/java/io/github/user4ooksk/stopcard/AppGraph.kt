@@ -18,7 +18,9 @@ import io.github.user4ooksk.stopcard.data.RulesRepository
 import io.github.user4ooksk.stopcard.data.SettingsRepository
 import io.github.user4ooksk.stopcard.data.db.StopDatabase
 import io.github.user4ooksk.stopcard.model.ControlResult
-import io.github.user4ooksk.stopcard.module.SystemFacts
+import io.github.user4ooksk.stopcard.bridge.RootShell
+import io.github.user4ooksk.stopcard.bridge.RecoveryInstaller
+import io.github.user4ooksk.stopcard.policy.AppKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,14 +45,16 @@ data class ClearHistoryResult(val local: Local, val module: ModuleClient.Command
 class AppGraph(val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val database = StopDatabase.create(context)
-    private val identities = SystemFacts(context)
+    private val identities = PackageIdentities(context)
+    private val root = RootShell()
+    val recovery = RecoveryInstaller(context, root)
 
     val settings = SettingsRepository(context, scope)
     val events = EventsRepository(context, database.events())
-    val apps = InstalledApps(context)
+    val apps = InstalledApps(context, identities)
     val rules = RulesRepository(database.rules(), identities::currentIdentity, apps::isInstalled)
     val icons = AppIcons(context, scope)
-    val module = ModuleClient(context, scope)
+    val module = ModuleClient(context, scope, root, identities)
     val sync = ConfigSync(scope, settings, rules, apps, module, context.packageName)
 
     enum class BackgroundOperation { APPS, HISTORY, PACKAGE_WATCH }
@@ -58,6 +62,8 @@ class AppGraph(val context: Context) {
     private val _backgroundErrors = MutableStateFlow<Map<BackgroundOperation, String>>(emptyMap())
     val backgroundErrors: StateFlow<Map<BackgroundOperation, String>> = _backgroundErrors.asStateFlow()
     private val controlMutex = Mutex()
+    private val cleanMutex = Mutex()
+    private var cleaned: Map<String, io.github.user4ooksk.stopcard.model.InstalledApp>? = null
     private val historyMutex = Mutex()
 
     @Volatile private var foreground = false
@@ -110,10 +116,14 @@ class AppGraph(val context: Context) {
     }
 
     private suspend fun refreshAppsAndCleanRules() {
-        val installed = apps.refresh()
-        if (installed.isEmpty()) return
-        val missing = rules.all().filterKeys { it !in installed }.mapValues { it.value.identity }
-        rules.deleteStale(missing)
+        apps.refresh()
+        cleanMutex.withLock {
+            val installed = apps.apps.value ?: return
+            if (installed === cleaned || installed.isEmpty()) return
+            val missing = rules.all().filterKeys { it !in installed }.mapValues { it.value.identity }
+            rules.deleteStale(missing)
+            cleaned = installed
+        }
     }
 
     private suspend fun backgroundSync() {
@@ -175,7 +185,7 @@ class AppGraph(val context: Context) {
         ClearHistoryResult(local, module.clearModuleLog())
     }
 
-    suspend fun stopNow(packages: Collection<String>): ModuleClient.CommandOutcome {
+    suspend fun stopNow(packages: Collection<AppKey>): ModuleClient.CommandOutcome {
         val outcome = module.stopNow(packages)
         if (outcome is ModuleClient.CommandOutcome.Completed) {
             scope.launch { recover(BackgroundOperation.HISTORY) { syncEvents() } }

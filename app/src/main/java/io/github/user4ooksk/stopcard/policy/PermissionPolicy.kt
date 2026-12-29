@@ -71,6 +71,7 @@ data class PermissionView(
     val stopAt: Long?,
     val running: Boolean = false,
     val lastActiveAt: Long = 0,
+    val hasNotification: Boolean = false,
 )
 
 /**
@@ -100,6 +101,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     private var serial = 0L
     private var rule = AccessRule()
     private var ready = false
+    private var baselined = false
     private var paused = true
     private var notificationsKnown = false
     private var boot: String? = null
@@ -114,6 +116,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     @Synchronized fun setApps(apps: Collection<AppKey>, at: Long = 0) {
         val now = time(at)
         val primary = apps.filter { it.userId == 0 }.associateBy { it.packageName }
+        if (primary == this.apps) return
         for ((pkg, old) in tracks.toMap()) {
             if (primary[pkg] != old.app) {
                 tracks.remove(pkg)
@@ -122,7 +125,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
                     val affected = flow.packages
                     if (flow.source == pkg) operations.remove(flow) else operations.remove(flow, pkg)
                     val remaining = if (flow.targets.isEmpty()) emptySet() else flow.packages
-                    invalidateEndedWork(affected - remaining - pkg)
+                    (affected - remaining - pkg).forEach(::invalidateEndedWork)
                 }
                 visibleWindows.values.removeAll { it == pkg }
                 primary[pkg]?.let { tracks[pkg] = CardState(it) }
@@ -204,7 +207,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         cancelIdleStop(pkg, t)
         t.due = null
         t.openedUntil = now + rule.hiddenReviewMs
-        t.reason = "opening_activity"
+        if (!t.closing) t.reason = "opening_activity"
         publish(now)
     }
 
@@ -256,10 +259,16 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         val t = track(pkg) ?: return
         t.lastMutationSeq = maxOf(t.lastMutationSeq, snapshotSeq)
         if (task in t.activated) invalidate(pkg)
-        if (t.remove(task, userClosed, ready)) {
+        if (t.remove(task, userClosed, baselined)) {
             t.close()
         }
         publish(time(at))
+    }
+
+    private inline fun List<TaskFact>.filterToKeys(matches: (TaskFact) -> Boolean): Set<TaskKey> {
+        val result = HashSet<TaskKey>()
+        for (task in this) if (matches(task)) result += task.key
+        return result
     }
 
     @Synchronized fun reconcile(world: WorldSnapshot, at: Long = 0) {
@@ -302,19 +311,26 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             visibleWindows.values.removeAll { !newer(it) }
             visibleWindows.putAll(windows.filterValues { !newer(it) })
         }
-        val byOwner = world.tasks.filter { it.key.userId == 0 && it.key.boot == world.boot }.groupBy { it.owner }
-        for (pkg in byOwner.keys + world.visiblePackages + world.tasks.filter { it.key.userId == 0 }.flatMap { it.visiblePackages }) track(pkg)
+        val byOwner = HashMap<String, MutableList<TaskFact>>()
+        val visiblePackages = HashSet(world.visiblePackages)
+        for (task in world.tasks) {
+            if (task.key.userId != 0) continue
+            visiblePackages.addAll(task.visiblePackages)
+            if (task.key.boot == world.boot) byOwner.getOrPut(task.owner) { ArrayList() }.add(task)
+        }
+        for (pkg in byOwner.keys) track(pkg)
+        for (pkg in visiblePackages) track(pkg)
         for ((pkg, t) in tracks) {
             if (newer(pkg)) continue
             val owned = byOwner[pkg].orEmpty()
-            val eligible = owned.filter { it.eligible }.mapTo(HashSet()) { it.key }
-            // Restored pre-reboot recents have no live activities or visible windows until opened.
-            val liveEligible = owned.filter {
+            val eligible = if (owned.isEmpty()) emptySet() else owned.filterToKeys { it.eligible }
+            // Historical recents without live participants do not prove a new open.
+            val liveEligible = if (eligible.isEmpty()) emptySet() else owned.filterToKeys {
                 it.eligible && (it.participants.isNotEmpty() || it.visiblePackages.isNotEmpty())
-            }.mapTo(HashSet()) { it.key }
+            }
             val wasCards = t.cards
-            val appeared = liveEligible - t.activeCandidates
-            if (!first && (appeared - t.activated).isNotEmpty()) {
+            val appeared = if (liveEligible.isEmpty()) emptySet() else liveEligible - t.activeCandidates
+            if (!first && appeared.any { it !in t.activated }) {
                 // A missed open is uncertainty, not permission. Cancel the old stop and wait for
                 // event provenance. It must never kill a newly opened session using an old ticket.
                 invalidate(pkg)
@@ -322,7 +338,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
                 cancelIdleStop(pkg, t)
                 t.uncertainTasks += appeared - t.activated
             }
-            val onScreen = pkg in world.visiblePackages || world.tasks.any { it.key.userId == 0 && pkg in it.visiblePackages }
+            val onScreen = pkg in visiblePackages
             if (onScreen != t.visible) {
                 invalidate(pkg)
                 if (onScreen) { t.restricted = false; t.closing = false; t.idleSince = null; t.lastActiveAt = now }
@@ -331,14 +347,14 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             if (onScreen) {
                 // Continue a verified session only through tasks actually displayed by its owner.
                 // This also covers a visible document when the window callback is unavailable.
-                t.activated += owned.filter { pkg in it.visiblePackages }.map { it.key }
+                for (task in owned) if (pkg in task.visiblePackages) t.activated += task.key
             }
             // PiP and other temporary recents eligibility changes do not end task identity.
-            val present = owned.mapTo(HashSet()) { it.key }
+            val present = if (owned.isEmpty()) emptySet() else owned.mapTo(HashSet()) { it.key }
             t.activated.retainAll(present)
             t.uncertainTasks.retainAll(present)
             t.uncertainTasks.removeAll(t.activated)
-            t.cards = eligible.intersect(t.activated)
+            t.cards = if (eligible.isEmpty() || t.activated.isEmpty()) emptySet() else eligible.intersect(t.activated)
             if (t.cards.isNotEmpty()) {
                 t.openedUntil = 0
                 if (t.reason == "user_closed") t.closing = false
@@ -358,6 +374,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
             }
         }
         taskOwners = taskOwners.filterValues(::newer) + world.tasks.filterNot { newer(it.owner) }.associate { it.key to it.owner }
+        baselined = true
         ready = true
         reviewFlows(now)
         publish(now)
@@ -375,7 +392,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     ): Long? {
         val now = time(at)
         if (systemDependency && (!observed || source != target.packageName || target.component.isNullOrBlank() ||
-                target.kind !in setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER) ||
+                target.kind !in SYSTEM_DEPENDENCIES ||
                 apps[source]?.let(::systemBound) != true)) return null
         if (systemBinding) {
             if (observed || target.kind != EntryKind.BIND || target.component.isNullOrBlank()) return null
@@ -425,7 +442,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     @Synchronized fun dependency(id: Long, from: String, target: CallTarget, at: Long = 0): Boolean {
         val f = flows[id] ?: return false
         if (!f.contains(target.packageName) || target.component.isNullOrBlank() ||
-            target.kind !in setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER, EntryKind.BROADCAST)) return false
+            target.kind !in DEPENDENCIES) return false
         return extendFlow(id, from, target, at)
     }
 
@@ -479,8 +496,8 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     @Synchronized fun bind(id: Long, token: String, target: CallTarget, at: Long = 0, caller: AppKey? = null): Boolean {
         val f = flows[id] ?: return false
         val work = f.targets[target.packageName] ?: return false
-        val matching = work.grants.filter { it.target == target && (caller == null || it.caller == caller) }
-        val grant = if (caller == null) matching.singleOrNull() else matching.firstOrNull()
+        val grant = if (caller == null) work.grants.singleOrNull { it.target == target }
+            else work.grants.firstOrNull { it.target == target && it.caller == caller }
         if (grant == null) return false
         // These are actual native connections, not component metadata. Track all accepted work;
         // the native lifetime review removes ended records even when a callback was missed.
@@ -528,15 +545,15 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
                 if (tracks[target.packageName]?.visible == true) target.reviewAt = now + rule.hiddenReviewMs
                 else if (!target.live && (target.finished || now >= target.reviewAt)) {
                     operations.remove(flow, target.packageName)
-                    invalidateEndedWork(setOf(target.packageName))
+                    invalidateEndedWork(target.packageName)
                 }
             }
-            if (flow.targets.isEmpty()) invalidateEndedWork(setOf(flow.source))
+            if (flow.targets.isEmpty()) invalidateEndedWork(flow.source)
         }
     }
 
-    private fun invalidateEndedWork(packages: Set<String>) {
-        for (pkg in packages) tracks[pkg]?.let {
+    private fun invalidateEndedWork(pkg: String) {
+        tracks[pkg]?.let {
             invalidate(pkg)
             it.due = null
         }
@@ -572,7 +589,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     }
 
     /** The first running snapshot is a baseline; later process starts permit targeted review. */
-    @Synchronized fun running(packages: Set<String>, at: Long = 0, baseline: Boolean) {
+    @Synchronized internal fun running(packages: Set<String>, at: Long = 0, baseline: Boolean) {
         updateProcessStates(packages.associateWith { ACTIVE_UNKNOWN_ADJ }, null, at, baseline)
     }
 
@@ -627,6 +644,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     /** An active notification protects a cardless background app from idle auto-stop. */
     @Synchronized fun notificationPosted(pkg: String, at: Long = 0) {
         val t = track(pkg) ?: return
+        if (t.hasNotification) return
         t.hasNotification = true
         cancelIdleStop(pkg, t)
         publish(time(at))
@@ -678,33 +696,57 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         return result
     }
 
-    /** Final memory check; the adapter also checks Android identity and facts before this point. */
-    fun valid(ticket: StopTicket, group: Set<String> = emptySet()): Boolean {
-        val p = published
-        val v = p.states[ticket.app.packageName] ?: return false
-        return p.ready && !p.paused && p.rule.enabled && !p.rule.observe &&
-            p.rule.generation == ticket.configGeneration && p.apps[ticket.app.packageName] == ticket.app &&
-            p.versions[ticket.app.packageName] == ticket.revision &&
-            (v.state == "pending" || (ticket.reason == "manual" && !v.visible && v.flows == 0 && v.state in setOf("card", "managed", "stopped"))) &&
-            !sharedUidStopProtected(p, ticket.app, group)
+    /** Recheck only this UID; a live change cannot restart another UID's idle clock. */
+    @Synchronized fun recheckIdleGroup(ticket: StopTicket, group: Set<String>, adjs: Map<String, Int>,
+        notifications: Set<String>?, at: Long = 0): Boolean {
+        if (notifications != null && ticket.app.packageName in adjs && group.all { pkg ->
+                pkg !in notifications && adjs[pkg]?.let { it in CACHED_MIN_ADJ..CACHED_MAX_ADJ } != false
+            }) return true
+        for (pkg in group) tracks[pkg]?.let { t ->
+            t.idleCached = false
+            if (notifications != null && pkg in notifications) t.hasNotification = true
+            cancelIdleStop(pkg, t)
+        }
+        publish(time(at))
+        return false
     }
 
-    fun sharedUidProtected(app: AppKey, group: Set<String>): Boolean = sharedUidProtected(published, app, group)
+    enum class StopCheck { VALID, CANCELED, PROTECTED }
 
-    private fun sharedUidStopProtected(p: Published, app: AppKey, group: Set<String>): Boolean = group.any { pkg ->
+    /** Final memory check; the adapter also checks Android identity and facts before this point. */
+    fun valid(ticket: StopTicket, group: Set<String> = emptySet()) = checkStop(ticket, group) == StopCheck.VALID
+
+    fun checkStop(ticket: StopTicket, group: Set<String>): StopCheck {
+        val p = published
+        val v = p.states[ticket.app.packageName] ?: return StopCheck.CANCELED
+        val current = p.ready && !p.paused && p.rule.enabled && !p.rule.observe &&
+            p.rule.generation == ticket.configGeneration && p.apps[ticket.app.packageName] == ticket.app &&
+            p.versions[ticket.app.packageName] == ticket.revision &&
+            (v.state == "pending" || (ticket.reason == "manual" && !v.visible && v.flows == 0 && v.state in MANUAL_STATES))
+        return when {
+            !current -> StopCheck.CANCELED
+            ticket.reason == "unlicensed_running" && group.any { p.states[it]?.hasNotification == true } -> StopCheck.CANCELED
+            ticket.app.uid < 10000 || sharedUidBlocksStop(p, ticket.app, group) -> StopCheck.PROTECTED
+            else -> StopCheck.VALID
+        }
+    }
+
+    fun sharedUidBlocksEntry(app: AppKey, group: Set<String>): Boolean = sharedUidBlocksEntry(published, app, group)
+
+    private fun sharedUidBlocksStop(p: Published, app: AppKey, group: Set<String>): Boolean = group.any { pkg ->
         pkg != app.packageName && (p.apps[pkg]?.let { member ->
             val state = p.states[pkg]
             member.uid != app.uid || pkg in p.rule.essential || member in p.rule.exceptions ||
-                (state?.state ?: "managed") !in setOf("managed", "pending", "stopped") ||
+                (state?.state ?: "managed") !in UNPROTECTED_STATES ||
                 (state != null && state.running && state.state == "managed")
         } ?: true)
     }
 
-    private fun sharedUidProtected(p: Published, app: AppKey, group: Set<String>): Boolean = group.any { pkg ->
+    private fun sharedUidBlocksEntry(p: Published, app: AppKey, group: Set<String>): Boolean = group.any { pkg ->
         pkg != app.packageName && (p.apps[pkg]?.let { member ->
             member.uid != app.uid || pkg in p.rule.essential || member in p.rule.exceptions ||
                 pkg !in p.restricted || p.states[pkg]?.let { it.visible || it.cards > 0 || it.flows > 0 ||
-                it.state in setOf("opening", "uncertain") } == true
+                it.state in OPENING_STATES } == true
         } ?: true)
     }
 
@@ -713,7 +755,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         track(pkg) ?: return null
         publish(time(lastNow))
         val v = published.states[pkg] ?: return null
-        if (v.visible || v.flows > 0 || v.state !in setOf("card", "managed", "pending", "stopped")) return null
+        if (v.visible || v.flows > 0 || v.state !in MANUAL_OR_PENDING) return null
         return StopTicket(v.app, revisions[pkg] ?: 0, rule.generation, "manual")
     }
 
@@ -744,8 +786,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
     }
 
     /** Bounded, in-memory entry check. Other users and unknown identities are never managed. */
-    @Suppress("UNUSED_PARAMETER")
-    fun entry(userId: Int, target: CallTarget, now: Long = 0, caller: AppKey? = null): EntryDecision {
+    fun entry(userId: Int, target: CallTarget, caller: AppKey? = null): EntryDecision {
         val p = published
         if (userId != 0) return EntryDecision(true, "other_user")
         if (target.kind == EntryKind.ACTIVITY) return EntryDecision(true, "android_activity")
@@ -754,7 +795,7 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         if (target.packageName in p.rule.essential) return EntryDecision(true, "essential")
         if (app in p.rule.exceptions) return EntryDecision(true, "exception")
         val v = p.states[target.packageName] ?: return EntryDecision(true, "not_closed")
-        if (v.state in setOf("essential", "exception", "visible", "card")) return EntryDecision(true, v.state)
+        if (v.state in ALLOWED_STATES) return EntryDecision(true, v.state)
         if (v.state == "opening") return EntryDecision(true, "open_confirm")
         if (v.state == "uncertain") return EntryDecision(true, "task_provenance_unknown", true)
         if (v.flows > 0) return EntryDecision(true, "operation")
@@ -767,25 +808,27 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
 
     fun views(): List<PermissionView> = published.states.values.toList()
     fun hasCard(app: AppKey): Boolean = published.apps[app.packageName] == app &&
-        published.states[app.packageName]?.let { it.cards > 0 && it.state in setOf("card", "visible") } == true
-    fun liveFlowIds(): Set<Long> = synchronized(this) { flows.keys.toSet() }
+        published.states[app.packageName]?.let { it.cards > 0 && it.state in CARD_STATES } == true
+    internal fun liveFlowIds(): Set<Long> = synchronized(this) { flows.keys.toSet() }
     @Synchronized fun hasPendingWork(): Boolean =
-        tracks.values.any { it.due != null || it.openedUntil > lastNow || it.widgetUntil > lastNow } || flows.isNotEmpty()
+        tracks.values.any { it.due != null || it.openedUntil > lastNow || it.widgetUntil > lastNow } ||
+            flows.values.any { it.targets.values.any { target -> !target.live } }
     @Synchronized fun operationTokens(): Set<String> = operations.tokens()
     @Synchronized fun systemBound(app: AppKey): Boolean = apps[app.packageName] == app && flows.values.any { f ->
         f.systemBinding && f.targets[app.packageName]?.live == true
     }
     fun flowFor(pkg: String, activity: String? = null): Long? = synchronized(this) {
-        val matching = flows.values.filter { f -> !f.systemBinding && f.contains(pkg) &&
-            (activity == null || f.sourceActivity == activity || activity in f.targets[pkg]?.activities.orEmpty()) }
-        matching.singleOrNull()?.id
+        flows.values.singleOrNull { f -> !f.systemBinding && f.contains(pkg) &&
+            (activity == null || f.sourceActivity == activity || activity in f.targets[pkg]?.activities.orEmpty()) }?.id
     }
     fun flowForCall(caller: AppKey, target: CallTarget): Long? = synchronized(this) {
-        val matching = flows.values.filter { f -> f.grants.any { it.caller == caller && it.target == target } }
-        (matching.singleOrNull { it.systemBinding } ?: matching.singleOrNull())?.id
+        // An exact system binding takes precedence over ordinary flows.
+        fun match(system: Boolean) = flows.values.singleOrNull { f ->
+            f.systemBinding == system && f.targets[target.packageName]?.grants?.any { it.caller == caller && it.target == target } == true
+        }
+        match(true)?.id ?: match(false)?.id
     }
 
-    fun isVisible(pkg: String): Boolean = published.states[pkg]?.visible == true
     fun hasSession(app: AppKey): Boolean = published.apps[app.packageName] == app &&
         published.states[app.packageName]?.let { it.visible || it.cards > 0 || it.flows > 0 || it.state == "opening" } == true
     fun isRestricted(pkg: String): Boolean = pkg in published.restricted
@@ -823,9 +866,15 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
         lastNow = now
         val flowCounts = HashMap<String, Int>()
         for (f in flows.values) {
-            for (pkg in f.packages) flowCounts[pkg] = (flowCounts[pkg] ?: 0) + 1
+            flowCounts[f.source] = (flowCounts[f.source] ?: 0) + 1
+            for (pkg in f.targets.keys) if (pkg != f.source) flowCounts[pkg] = (flowCounts[pkg] ?: 0) + 1
         }
-        val states = tracks.mapValues { (pkg, t) ->
+        val states = LinkedHashMap<String, PermissionView>(tracks.size)
+        val restricted = HashSet<String>()
+        val idleCandidates = HashSet<String>()
+        for ((pkg, t) in tracks) {
+            if (t.restricted) restricted += pkg
+            if (t.idleSince != null || (t.closing && t.reason == "unlicensed_running")) idleCandidates += pkg
             val activeFlows = (flowCounts[pkg] ?: 0) + if (t.widgetUntil > now) 1 else 0
             val reasons = rule.essential[pkg].orEmpty()
             val state = when {
@@ -840,16 +889,23 @@ class PermissionPolicy(private val clock: (() -> Long)? = null) {
                 t.closing -> "pending"
                 else -> "managed"
             }
-            PermissionView(t.app, t.cards.size, t.visible, activeFlows, state, reasons, t.due, t.running, t.lastActiveAt)
+            states[pkg] = PermissionView(t.app, t.cards.size, t.visible, activeFlows, state, reasons, t.due, t.running, t.lastActiveAt, t.hasNotification)
         }
         published = Published(
             rule, ready, paused, apps, states, revisions.toMap(),
-            tracks.filterValues { it.restricted }.keys.toSet(),
-            tracks.filterValues { it.idleSince != null || (it.closing && it.reason == "unlicensed_running") }.keys.toSet(),
+            restricted, idleCandidates,
         )
     }
 
     companion object {
+        private val SYSTEM_DEPENDENCIES = setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER)
+        private val DEPENDENCIES = setOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER, EntryKind.BROADCAST)
+        private val MANUAL_STATES = setOf("card", "managed", "stopped")
+        private val UNPROTECTED_STATES = setOf("managed", "pending", "stopped")
+        private val OPENING_STATES = setOf("opening", "uncertain")
+        private val MANUAL_OR_PENDING = setOf("card", "managed", "pending", "stopped")
+        private val ALLOWED_STATES = setOf("essential", "exception", "visible", "card")
+        private val CARD_STATES = setOf("card", "visible")
         const val OPEN_CONFIRM_MS = 3_000L
         const val RETRY_MS = 30_000L
         const val CACHED_MIN_ADJ = 900

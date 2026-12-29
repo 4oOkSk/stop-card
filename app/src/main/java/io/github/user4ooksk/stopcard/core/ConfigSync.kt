@@ -30,6 +30,7 @@ class ConfigSync(
 ) {
     private val writeMutex = Mutex()
     private var written: ModuleProtocol.Config? = null
+    @Volatile private var dirty = true
 
     fun start() {
         scope.launch {
@@ -40,7 +41,7 @@ class ConfigSync(
                     delay(2_000)
                     true
                 }
-                .collect { root -> if (root) runBackgroundSync() }
+                .collect { root -> dirty = true; if (root) runBackgroundSync() }
         }
         scope.launch {
             while (true) {
@@ -55,6 +56,11 @@ class ConfigSync(
         try {
             writeMutex.withLock {
                 if (module.isActive() && module.rootAvailable.value && !module.synchronization.value.reloadRequired) {
+                    val sync = module.synchronization.value
+                    val connected = (module.state.value as? ModuleClient.State.Connected)?.module
+                    if (!dirty && !sync.pending && sync.error == null && (written == null ||
+                            connected?.configLoaded == true && connected.configGeneration == written?.configGeneration)) return@withLock
+                    dirty = false
                     applyLatest(force = false)
                 }
             }
@@ -119,11 +125,15 @@ class ConfigSync(
                 (module.state.value as? ModuleClient.State.Connected)?.module
             },
             resume = { agent -> module.setPaused(false, ModuleClient.ResumeConfirmation(target, agent)) },
-        ).also { if (it is ControlResult.Applied) module.refresh() }
+        )
     }
 
     suspend fun reload() {
         writeMutex.withLock {
+            module.refresh()
+            check((module.state.value as? ModuleClient.State.Failed)?.reason != ModuleClient.FailureReason.VERSION_MISMATCH) {
+                "模块版本不匹配，请重启后打开应用"
+            }
             written = reloadConfiguration(
                 load = module::loadConfiguration,
                 requireReload = module::requireConfigurationReload,
@@ -194,5 +204,17 @@ internal suspend fun confirmAndResume(
     } ?: return ControlResult.PendingConfirmation(target.configGeneration, "模块尚未确认配置，保持暂停")
     if (confirmed.emergencyDisabled) return ControlResult.Failed("模块已进入紧急锁定")
     if (!resume(confirmed)) return ControlResult.Failed("配置、模块进程或紧急锁定状态已变化，未完成恢复")
-    return ControlResult.Applied(enabled = true)
+    // Only the unpaused agent can finish installing hooks and become ready.
+    val ready = withTimeoutOrNull(minOf(timeoutMs, 2_500L)) {
+        var agent = sample()
+        while (agent == null || !agent.ready || agent.paused || !agent.configLoaded || agent.emergencyDisabled ||
+            agent.configGeneration != target.configGeneration || agent.observeOnly != target.observeOnly ||
+            agent.pid != confirmed.pid || agent.bootId != confirmed.bootId) {
+            delay(250)
+            agent = sample()
+        }
+        agent
+    }
+    return if (ready != null) ControlResult.Applied(enabled = true)
+        else ControlResult.PendingConfirmation(target.configGeneration, "配置已确认，等待模块就绪")
 }

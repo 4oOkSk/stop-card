@@ -41,6 +41,7 @@ import io.github.user4ooksk.stopcard.ui.components.GroupCard
 import io.github.user4ooksk.stopcard.ui.components.GroupDivider
 import io.github.user4ooksk.stopcard.ui.components.SectionHeader
 import io.github.user4ooksk.stopcard.ui.graphViewModel
+import io.github.user4ooksk.stopcard.ui.Protection
 import io.github.user4ooksk.stopcard.ui.moduleProblem
 import io.github.user4ooksk.stopcard.ui.synchronizationMessage
 
@@ -111,7 +112,9 @@ private fun SettingsList(
                     onChange = main::setProtectionEnabled,
                 )
                 GroupDivider()
-                SettingSwitch("观察模式", stringResource(R.string.observe_mode_explanation), current.observeOnly, onChange = viewModel::setObserveOnly)
+                SettingSwitch("观察模式", stringResource(R.string.observe_mode_explanation), current.observeOnly) { on ->
+                    viewModel.update { it.copy(observeOnly = on) }
+                }
                 GroupDivider()
                 SettingSwitch("自动停止无卡闲置后台", "无卡应用转为后台闲置且无未读通知时，延迟复核后自动停止；不打断前台服务、快捷开关与同步。", current.stopIdleBackground) { on ->
                     viewModel.update { it.copy(stopIdleBackground = on) }
@@ -124,7 +127,7 @@ private fun SettingsList(
         }
         item {
             GroupCard {
-                ModuleSummary(module, synchronization)
+                ModuleSummary(module, synchronization, loadState)
                 synchronizationMessage(synchronization)?.let { message ->
                     GroupDivider()
                     if (synchronization.error != null || synchronization.reloadRequired) {
@@ -268,25 +271,25 @@ internal fun RowMessage(title: String, body: String? = null) {
 }
 
 @Composable
-internal fun ModuleSummary(module: ModuleClient.State, sync: ModuleClient.Synchronization) {
-    when (module) {
-        ModuleClient.State.NoRoot -> RowMessage("需要 Root", "请授予 Stop Card Root 权限。")
-        ModuleClient.State.Waiting -> RowMessage("等待模块", "正在读取模块状态。")
-        is ModuleClient.State.Failed -> RowMessage("模块未就绪", moduleProblem(module.reason))
-        is ModuleClient.State.Connected -> {
-            val snapshot = module.module
-            when {
-                snapshot.emergencyDisabled -> RowMessage("已锁定暂停", "请在“故障恢复”中检查状态并解除锁定。")
-                !snapshot.configLoaded -> RowMessage("等待配置", moduleProblem(snapshot.lastError ?: "configuration_missing"))
-                snapshot.paused -> RowMessage("已暂停")
-                !snapshot.ready -> RowMessage("模块未就绪", moduleProblem(snapshot.lastError))
-                sync.pending || sync.error != null || sync.reloadRequired -> RowMessage("已连接，配置待确认")
-                snapshot.observeOnly -> RowMessage("观察中")
-                else -> RowMessage("已启用")
-            }
-            if (snapshot.lastError != null && snapshot.configLoaded && (snapshot.paused || snapshot.ready)) {
-                RowMessage("模块提示", moduleProblem(snapshot.lastError))
-            }
-        }
+internal fun ModuleSummary(module: ModuleClient.State, sync: ModuleClient.Synchronization, loaded: LoadState) {
+    if (loaded !is LoadState.Loaded) {
+        RowMessage(if (loaded is LoadState.Failed) "设置读取失败" else "正在读取设置")
+        return
+    }
+    when (val protection = Protection.of(loaded.settings, module, sync)) {
+        Protection.RootMissing -> RowMessage("需要 Root", "请授予 Stop Card Root 权限。")
+        Protection.Starting -> RowMessage("等待模块", "正在读取模块状态。")
+        is Protection.Failed -> RowMessage("模块未就绪", moduleProblem(protection.reason))
+        is Protection.EmergencyPaused -> RowMessage("已锁定暂停", "请在“故障恢复”中检查状态并解除锁定。")
+        is Protection.NotConfigured -> RowMessage("等待配置", protection.message)
+        Protection.Paused -> RowMessage("已暂停")
+        is Protection.Degraded -> RowMessage("模块未就绪", protection.message)
+        Protection.Pending -> RowMessage("已连接，配置待确认")
+        Protection.Observe -> RowMessage("观察中")
+        Protection.Active -> RowMessage("已启用")
+    }
+    val snapshot = (module as? ModuleClient.State.Connected)?.module ?: return
+    if (snapshot.lastError != null && snapshot.configLoaded && (snapshot.paused || snapshot.ready)) {
+        RowMessage("模块提示", moduleProblem(snapshot.lastError))
     }
 }

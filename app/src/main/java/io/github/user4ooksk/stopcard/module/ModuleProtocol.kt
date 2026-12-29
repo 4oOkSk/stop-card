@@ -13,7 +13,7 @@ import org.json.JSONObject
  * directory is root/system owned; it is not a general-purpose IPC surface.
  */
 object ModuleProtocol {
-    const val VERSION = 2
+    const val VERSION = 3
     const val MAX_CONFIG_BYTES = 256 * 1024
     const val MAX_COMMAND_BYTES = 64 * 1024
     const val DIR = "/data/system/stop_card"
@@ -32,7 +32,7 @@ object ModuleProtocol {
         if (previous != null && previous.copy(configGeneration = 0) == desired.copy(configGeneration = 0) && diskGeneration >= confirmed) return previous
         require(diskGeneration <= desired.configGeneration && confirmed <= desired.configGeneration) { "系统配置已更新，请先重新载入系统配置" }
         val latest = maxOf(0, diskGeneration, confirmed, desired.configGeneration)
-        return desired.copy(configGeneration = latest + 1)
+        return desired.copy(configGeneration = Math.addExact(latest, 1))
     }
 
     fun stateIssue(state: ModuleState, boot: String?, elapsed: Long, version: Int, expectedPid: Int? = null): String? = when {
@@ -72,8 +72,9 @@ object ModuleProtocol {
         companion object {
             fun fromJson(text: String): Config? = runCatching {
                 if (text.toByteArray(Charsets.UTF_8).size > MAX_CONFIG_BYTES) return null
-                val o = JSONObject(text)
-                if (o.get("protocol") !is Int || o.getInt("protocol") != VERSION) return null
+                val parser = org.json.JSONTokener(text)
+                val o = parser.nextValue() as JSONObject
+                if (parser.nextClean() != '\u0000' || o.get("protocol") != VERSION) return null
                 if (o.get("enabled") !is Boolean) return null
                 if (o.get("observeOnly") !is Boolean) return null
                 if (o.get("reviewMs") !is Int && o.get("reviewMs") !is Long) return null
@@ -89,11 +90,7 @@ object ModuleProtocol {
                 if (o.get("selfPackage") !is String) return null
                 val selfPackage = o.getString("selfPackage")
                 if (!PACKAGE_NAME.matches(selfPackage)) return null
-                val identities = o.getJSONArray("exceptionIdentities").let { array ->
-                    require(array.length() <= 2_000)
-                    (0 until array.length()).map { appKey(array.getJSONObject(it)) }.toSet()
-                }
-                if (identities.map { it.packageName }.toSet().size != identities.size) return null
+                val identities = o.getJSONArray("exceptionIdentities").identities(2_000)
                 Config(
                     enabled = o.getBoolean("enabled"),
                     observeOnly = o.getBoolean("observeOnly"),
@@ -110,18 +107,31 @@ object ModuleProtocol {
         }
     }
 
-    data class Card(
-        val taskId: Int,
-        val packageName: String,
-        val visible: Boolean,
-        val excluded: Boolean,
-    ) {
-        fun toJson(): JSONObject = JSONObject().apply {
-            put("taskId", taskId)
-            put("packageName", packageName)
-            put("visible", visible)
-            put("excluded", excluded)
+    /** Keep batch errors and count all omitted targets, including earlier truncations. */
+    internal fun batchReceipt(outcomes: Map<String, String>, budget: Int = 2048, omitted: Int = 0): String {
+        val receipt = JSONObject()
+        outcomes["<batch>"]?.let { receipt.put("<batch>", it) }
+        for ((pkg, outcome) in outcomes) {
+            if (pkg == "<batch>") continue
+            receipt.put(pkg, outcome)
+            if (receipt.toString().toByteArray().size > budget - 32) {
+                receipt.remove(pkg)
+                break
+            }
         }
+        val missing = omitted + outcomes.size - receipt.length()
+        if (missing > 0) receipt.put("<omitted>", missing)
+        return receipt.toString()
+    }
+
+    private fun compactReceipt(raw: String): String {
+        if (!raw.startsWith('{')) return raw.take(512)
+        return runCatching {
+            val json = JSONObject(raw)
+            val omitted = json.optInt("<omitted>")
+            json.remove("<omitted>")
+            batchReceipt(json.stringMap(), 512, omitted)
+        }.getOrDefault("clearing")
     }
 
     data class ModuleState(
@@ -135,7 +145,6 @@ object ModuleProtocol {
         val observeOnly: Boolean = false,
         val paused: Boolean = false,
         val lastError: String? = null,
-        val cards: List<Card> = emptyList(),
         val apps: List<RunningApp> = emptyList(),
         val stops: Int = 0,
         val pid: Int = 0,
@@ -165,20 +174,20 @@ object ModuleProtocol {
             require(maxBytes in 16 * 1024..192 * 1024)
             val full = toJson()
             if (full.toByteArray(Charsets.UTF_8).size <= maxBytes) return full
-            val totals = "apps=${apps.size}; cards=${cards.size}; flows=${flows.size}; roles=${essentialReasons.size}"
+            val totals = "apps=${apps.size}; flows=${flows.size}; roles=${essentialReasons.size}"
             var compact = copy(
                 stateTruncated = true,
                 lastError = lastError?.take(256),
                 hooks = hooks.entries.take(64).associate { it.key to it.value.take(128) },
                 diagnosticDetails = diagnosticDetails.entries.take(8).associate { it.key to it.value.take(256) } +
                     ("truncated_state" to "Lists and method details shortened; $totals"),
-                commandResults = commandResults.entries.toList().takeLast(4).associate { it.key to it.value.take(512) },
+                commandResults = commandResults.entries.toList().takeLast(4).associate { it.key to compactReceipt(it.value) },
             )
             while (true) {
                 val text = compact.toJson()
                 if (text.toByteArray(Charsets.UTF_8).size <= maxBytes) return text
-                if (compact.apps.isEmpty() && compact.cards.isEmpty() && compact.flows.isEmpty() && compact.essentialReasons.isEmpty()) {
-                    return compact.copy(hooks = emptyMap(), commandResults = emptyMap(),
+                if (compact.apps.isEmpty() && compact.flows.isEmpty() && compact.essentialReasons.isEmpty()) {
+                    return compact.copy(hooks = emptyMap(),
                         diagnosticDetails = mapOf("truncated_state" to totals)).toJson().also {
                         check(it.toByteArray(Charsets.UTF_8).size <= maxBytes) { "Status header exceeds transport limit" }
                     }
@@ -187,7 +196,6 @@ object ModuleProtocol {
                     appsComplete = compact.appsComplete && compact.apps.isEmpty(),
                     essentialComplete = compact.essentialComplete && compact.essentialReasons.isEmpty(),
                     apps = compact.apps.take(compact.apps.size / 2),
-                    cards = compact.cards.take(compact.cards.size / 2),
                     flows = compact.flows.take(compact.flows.size / 2),
                     essentialReasons = compact.essentialReasons.entries.take(compact.essentialReasons.size / 2).associate { it.key to it.value },
                 )
@@ -210,7 +218,6 @@ object ModuleProtocol {
                 put("notifications", notificationControl)
                 put("wakeups", wakeControl)
             })
-            put("cards", JSONArray().apply { cards.forEach { put(it.toJson()) } })
             put("apps", JSONArray().apply {
                 apps.forEach { app ->
                     put(JSONObject().apply {
@@ -219,7 +226,6 @@ object ModuleProtocol {
                         put("visible", app.visible)
                         put("stopped", app.stopped)
                         put("stopInMs", app.stopInMs)
-                        app.reason?.let { put("reason", it) }
                         put("state", app.state)
                         put("running", app.running)
                     })
@@ -247,8 +253,9 @@ object ModuleProtocol {
         }.toString()
 
         companion object {
-            fun fromJson(text: String): ModuleState? = runCatching {
-                val o = JSONObject(text)
+            fun fromJson(text: String): ModuleState? = runCatching { fromJson(JSONObject(text)) }.getOrNull()
+
+            internal fun fromJson(o: JSONObject): ModuleState? = runCatching {
                 if (o.get("protocol") != VERSION) return null
                 for (key in listOf("versionCode", "pid", "uid", "sdk", "stops")) require(o.get(key) is Int)
                 for (key in listOf("heartbeat", "heartbeatElapsed", "configGeneration", "appliedGeneration"))
@@ -257,7 +264,6 @@ object ModuleProtocol {
                 for (key in listOf("bootId", "taskSource")) require(o.get(key) is String)
                 val capabilities = o.getJSONObject("capabilities")
                 for (key in listOf("cards", "notifications", "wakeups")) require(capabilities.get(key) is String)
-                val cards = o.getJSONArray("cards").toCards()
                 val appRows = o.getJSONArray("apps")
                 val apps = appRows.toRunningApps()
                 ModuleState(
@@ -271,7 +277,6 @@ object ModuleProtocol {
                     observeOnly = o.optBoolean("observeOnly", false),
                     paused = o.optBoolean("paused", false),
                     lastError = o.optString("lastError").takeIf { it.isNotBlank() },
-                    cards = cards,
                     apps = apps,
                     stops = o.optInt("stops", 0),
                     pid = o.optInt("pid", 0),
@@ -316,8 +321,11 @@ object ModuleProtocol {
         }
 
         companion object {
-            fun listFromJsonLines(text: String): List<Event> = text.lineSequence()
-                .mapNotNull { line -> runCatching { fromJson(JSONObject(line)) }.getOrNull() }
+            fun listFromJsonLines(text: String, afterId: Long = Long.MIN_VALUE): List<Event> = text.lineSequence()
+                .mapNotNull { line -> runCatching {
+                    val row = JSONObject(line)
+                    if (row.getLong("id") > afterId) fromJson(row) else null
+                }.getOrNull() }
                 .toList()
 
             fun fromJson(o: JSONObject): Event = Event(
@@ -335,7 +343,6 @@ object ModuleProtocol {
         val configGeneration: Long = 0,
         val expiresAt: Long = 0,
         val stop: List<String> = emptyList(),
-        val stopAll: Boolean = false,
         val clearLog: Boolean = false,
         val identities: Set<AppKey> = emptySet(),
         val bootId: String = "",
@@ -347,7 +354,6 @@ object ModuleProtocol {
             put("configGeneration", configGeneration)
             put("expiresAt", expiresAt)
             put("stop", JSONArray(stop))
-            put("stopAll", stopAll)
             put("clearLog", clearLog)
             put("identities", JSONArray().apply { identities.forEach { put(it.toJson()) } })
             if (bootId.isNotEmpty() || expiresElapsed != 0L) {
@@ -376,24 +382,19 @@ object ModuleProtocol {
                 val timed = o.has("bootId") || o.has("expiresElapsed")
                 if (timed && (o.get("bootId") !is String || o.getString("bootId").isBlank() ||
                     o.get("expiresElapsed").let { it !is Int && it !is Long } || o.getLong("expiresElapsed") <= 0)) return null
-                if (o.get("stopAll") !is Boolean) return null
                 if (o.get("stop") !is JSONArray) return null
                 val stop = o.getJSONArray("stop").strictStringList() ?: return null
                 if (stop.size > 512 || stop.any { !PACKAGE_NAME.matches(it) }) return null
-                val identities = o.getJSONArray("identities").let { array ->
-                    require(array.length() <= 512)
-                    (0 until array.length()).map { appKey(array.getJSONObject(it)) }.toSet()
-                }
-                if (identities.map { it.packageName }.toSet().size != identities.size ||
-                    stop.any { pkg -> identities.none { it.packageName == pkg } }) return null
+                val names = HashSet<String>()
+                val identities = o.getJSONArray("identities").identities(512, names)
+                if (stop.any { it !in names }) return null
                 if (o.get("clearLog") !is Boolean) return null
-                if (o.getBoolean("clearLog") && (stop.isNotEmpty() || o.getBoolean("stopAll"))) return null
+                if (o.getBoolean("clearLog") && stop.isNotEmpty()) return null
                 Command(
                     id = o.getLong("id"),
                     configGeneration = o.getLong("configGeneration"),
                     expiresAt = o.getLong("expiresAt"),
                     stop = stop,
-                    stopAll = o.getBoolean("stopAll"),
                     clearLog = o.getBoolean("clearLog"),
                     identities = identities,
                     bootId = if (timed) o.getString("bootId") else "",
@@ -401,6 +402,19 @@ object ModuleProtocol {
                 )
             }.getOrNull()
         }
+    }
+
+    private val SIGNER = Regex("[a-f0-9]{64}(:[a-f0-9]{64})*")
+
+    private fun JSONArray.identities(limit: Int, names: HashSet<String> = HashSet()): Set<AppKey> {
+        require(length() <= limit)
+        val result = LinkedHashSet<AppKey>()
+        for (index in 0 until length()) {
+            val key = appKey(getJSONObject(index))
+            require(names.add(key.packageName))
+            result += key
+        }
+        return result
     }
 
     private val PACKAGE_NAME = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*")
@@ -419,7 +433,7 @@ object ModuleProtocol {
         require(o.get("installedAt") is Long || o.get("installedAt") is Int)
         require(o.getLong("installedAt") > 0)
         require(o.get("packageName") is String && PACKAGE_NAME.matches(o.getString("packageName")))
-        require(o.get("signer") is String && o.getString("signer").matches(Regex("[a-f0-9]{64}(:[a-f0-9]{64})*")))
+        require(o.get("signer") is String && o.getString("signer").matches(SIGNER))
         return AppKey(0, o.getString("packageName"), o.getInt("uid"), o.getLong("installedAt"), o.getString("signer"))
     }
 
@@ -435,21 +449,6 @@ object ModuleProtocol {
         return result
     }
 
-    private fun JSONArray?.toCards(): List<Card> {
-        if (this == null) return emptyList()
-        return (0 until length()).mapNotNull { index ->
-            runCatching {
-                val o = getJSONObject(index)
-                Card(
-                    taskId = o.getInt("taskId"),
-                    packageName = o.getString("packageName"),
-                    visible = o.optBoolean("visible", false),
-                    excluded = o.optBoolean("excluded", false),
-                )
-            }.getOrNull()
-        }
-    }
-
     private fun JSONArray?.toRunningApps(): List<RunningApp> {
         if (this == null) return emptyList()
         return (0 until length()).mapNotNull { index ->
@@ -461,7 +460,6 @@ object ModuleProtocol {
                     visible = o.optBoolean("visible", false),
                     stopped = o.optBoolean("stopped", false),
                     stopInMs = o.optLong("stopInMs", -1),
-                    reason = o.optString("reason").takeIf { it.isNotBlank() },
                     state = o.optString("state", "managed"),
                     running = o.optBoolean("running", false),
                 )

@@ -57,4 +57,23 @@ class StopCommitTest {
         })
         assertEquals(2, checks)
     }
+
+    @Test fun nativeReturnWithoutMatchingCommitIsNotSuccess() {
+        var faults = 0
+        val commit = StopCommit({ faults++ }) { true }
+        assertFalse(commit.run("a", 0) { })
+        assertFalse(commit.run("a", 0) { commit.cancellation("b", 0, true) })
+        assertFalse(commit.run("a", 0) { commit.cancellation("a", 1, true) })
+        assertFalse(commit.run("a", 0) { commit.cancellation("a", 0, false) })
+        assertEquals(4, faults)
+    }
+
+    @Test fun normalLockedVetoDoesNotDegradeTheHook() {
+        var allowed = true
+        val commit = StopCommit({ fail("Veto is not a hook failure") }) { allowed }
+        assertFalse(commit.run("a", 0) {
+            allowed = false
+            throw checkNotNull(commit.cancellation("a", 0, true))
+        })
+    }
 }

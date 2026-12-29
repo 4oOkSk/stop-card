@@ -2,6 +2,11 @@ package io.github.user4ooksk.stopcard.ui
 
 import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.model.AppSettings
+import io.github.user4ooksk.stopcard.model.InstalledApp
+import io.github.user4ooksk.stopcard.model.RunningApp
+
+internal fun InstalledApp.automaticallyProtected(row: RunningApp?, reasons: Set<String>): Boolean =
+    isSystem || row?.state == "essential" || reasons.isNotEmpty()
 
 /** Everything the UI needs to know about whether card control is working. */
 sealed interface Protection {

@@ -57,13 +57,9 @@ enum class StopReason(val code: String) {
     /** The last recent-task card for the app disappeared. */
     CARD_REMOVED("card_removed"),
 
-    /** A visible app stopped being visible, had no card, and its review window expired. */
-    LAST_VISIBLE("last_visible"),
-
     /** The user asked to stop it now. */
     MANUAL("manual"),
 
-    FLOW_FINISHED("flow_finished"),
     UNLICENSED_RUNNING("unlicensed_running"),
     CLOSED_APP_RESTARTED("closed_app_restarted"),
 
@@ -73,14 +69,8 @@ enum class StopReason(val code: String) {
     /** A task or policy read failed. */
     ERROR("error"),
 
-    /** A card removal is in the short review window. */
-    REVIEW("review"),
-
     /** A stop was blocked by shared-UID or system protection. */
-    BLOCKED("blocked"),
-
-    /** A pending stop was cancelled by a new card, pause or exception. */
-    CANCELED("canceled");
+    BLOCKED("blocked");
 
     companion object {
         fun of(code: String): StopReason = entries.firstOrNull { it.code == code } ?: ERROR
@@ -90,8 +80,8 @@ enum class StopReason(val code: String) {
 /** Events that represent an actual force-stop, not a review or a cancelled decision. */
 val StopReason.isStop: Boolean
     get() = when (this) {
-        StopReason.CARD_REMOVED, StopReason.LAST_VISIBLE, StopReason.MANUAL,
-        StopReason.FLOW_FINISHED, StopReason.UNLICENSED_RUNNING, StopReason.CLOSED_APP_RESTARTED -> true
+        StopReason.CARD_REMOVED, StopReason.MANUAL,
+        StopReason.UNLICENSED_RUNNING, StopReason.CLOSED_APP_RESTARTED -> true
         else -> false
     }
 
@@ -111,7 +101,6 @@ data class RunningApp(
     val stopped: Boolean = false,
     /** Milliseconds until the pending stop, or -1. */
     val stopInMs: Long = -1,
-    val reason: String? = null,
     val state: String = "managed",
     val running: Boolean = false,
 )

@@ -21,9 +21,6 @@ import kotlinx.coroutines.flow.Flow
 data class RuleEntity(
     @PrimaryKey val packageName: String,
     val mode: String,
-    val decided: Boolean,
-    val graceSeconds: Int?,
-    val updatedAt: Long,
     val userId: Int? = null,
     val uid: Int? = null,
     val installedAt: Long? = null,
@@ -36,17 +33,10 @@ data class EventEntity(
     val time: Long,
     val packageName: String,
     val reason: String,
-    val sinceLeftMs: Long,
     val detail: String = "",
 )
 
-data class PackageCount(
-    val packageName: String,
-    val count: Int,
-    val lastTime: Long,
-)
-
-private const val STOP_REASONS = "reason IN ('card_removed','last_visible','manual','flow_finished','unlicensed_running','closed_app_restarted')"
+private const val STOP_REASONS = "reason IN ('card_removed','manual','unlicensed_running','closed_app_restarted')"
 
 @Dao
 interface RuleDao {
@@ -89,13 +79,6 @@ interface EventDao {
     @Query("SELECT * FROM events ORDER BY time DESC LIMIT :limit")
     fun observeRecent(limit: Int): Flow<List<EventEntity>>
 
-    @Query(
-        "SELECT packageName, COUNT(*) AS count, MAX(time) AS lastTime FROM events " +
-            "WHERE time >= :since AND " + STOP_REASONS + " " +
-            "GROUP BY packageName"
-    )
-    fun observeCounts(since: Long): Flow<List<PackageCount>>
-
     @Query("SELECT COUNT(*) FROM events WHERE packageName = :packageName AND time >= :since AND " + STOP_REASONS)
     fun observeStopCountForPackage(packageName: String, since: Long): Flow<Int>
 
@@ -115,7 +98,7 @@ interface EventDao {
     suspend fun trimTo(max: Int)
 }
 
-@Database(entities = [RuleEntity::class, EventEntity::class], version = 2)
+@Database(entities = [RuleEntity::class, EventEntity::class], version = 3)
 abstract class StopDatabase : RoomDatabase() {
     abstract fun rules(): RuleDao
 
@@ -131,8 +114,27 @@ abstract class StopDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE rules_new (packageName TEXT NOT NULL PRIMARY KEY, mode TEXT NOT NULL, " +
+                    "userId INTEGER, uid INTEGER, installedAt INTEGER, signer TEXT)")
+                db.execSQL("INSERT INTO rules_new SELECT packageName, mode, userId, uid, installedAt, signer FROM rules")
+                db.execSQL("DROP TABLE rules")
+                db.execSQL("ALTER TABLE rules_new RENAME TO rules")
+                db.execSQL("CREATE TABLE events_new (id INTEGER NOT NULL PRIMARY KEY, time INTEGER NOT NULL, " +
+                    "packageName TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL)")
+                db.execSQL("INSERT INTO events_new SELECT id, time, packageName, " +
+                    "CASE WHEN reason IN ('last_visible','flow_finished') THEN 'card_removed' ELSE reason END, detail " +
+                    "FROM events WHERE reason NOT IN ('review','canceled')")
+                db.execSQL("DROP TABLE events")
+                db.execSQL("ALTER TABLE events_new RENAME TO events")
+                db.execSQL("CREATE INDEX index_events_time ON events(time)")
+                db.execSQL("CREATE INDEX index_events_packageName ON events(packageName)")
+            }
+        }
+
         fun create(context: Context): StopDatabase =
             Room.databaseBuilder(context, StopDatabase::class.java, "stopcard.db")
-                .addMigrations(MIGRATION_1_2).build()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
     }
 }

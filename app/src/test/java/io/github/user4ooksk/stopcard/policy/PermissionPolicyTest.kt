@@ -37,7 +37,7 @@ class PermissionPolicyTest {
 
     @Test fun freshInventoryAndNewProcessesAreNotPermissionViolations() {
         val p = policy()
-        for (kind in EntryKind.entries) assertTrue(p.entry(0, target(kind = kind), 2, b).allow)
+        for (kind in EntryKind.entries) assertTrue(p.entry(0, target(kind = kind), b).allow)
         p.running(setOf(a.packageName), 3, baseline = true)
         p.running(setOf(a.packageName, b.packageName), 4, baseline = false)
         p.runningWithoutPermission(c.packageName, 5)
@@ -47,10 +47,10 @@ class PermissionPolicyTest {
 
     @Test fun installerOpenAndAllOtherActivitiesBelongToAndroidEvenAfterAStop() {
         val p = policy(); stopped(p)
-        for (caller in listOf(null, b, a)) assertTrue(p.entry(0, target(kind = EntryKind.ACTIVITY), 11, caller).allow)
+        for (caller in listOf(null, b, a)) assertTrue(p.entry(0, target(kind = EntryKind.ACTIVITY), caller).allow)
         assertTrue(p.isRestricted(a.packageName)) // Admission alone does not pretend a page started.
         p.starting(a.packageName, 12)
-        assertTrue(p.entry(0, target(kind = EntryKind.PROVIDER), 13, b).allow)
+        assertTrue(p.entry(0, target(kind = EntryKind.PROVIDER), b).allow)
         p.opened(a.packageName, null, OpenSource.ACTIVITY, 14)
         assertFalse(p.isRestricted(a.packageName))
     }
@@ -58,24 +58,24 @@ class PermissionPolicyTest {
     @Test fun onlySuccessfulStopRestrictsKnownBackgroundCallers() {
         val p = policy(); opened(p)
         val ticket = closing(p)
-        assertTrue(p.entry(0, target(), 702, b).allow)
+        assertTrue(p.entry(0, target(), b).allow)
         p.completed(ticket, false, false, 703)
-        assertTrue(p.entry(0, target(), 704, b).allow)
+        assertTrue(p.entry(0, target(), b).allow)
         p.completed(ticket, true, false, 705)
         for (kind in EntryKind.entries.filter { it != EntryKind.ACTIVITY }) {
-            assertFalse(p.entry(0, target(kind = kind), 706, b).allow)
+            assertFalse(p.entry(0, target(kind = kind), b).allow)
         }
-        assertTrue(p.entry(0, target(c), 707, b).allow)
+        assertTrue(p.entry(0, target(c), b).allow)
     }
 
     @Test fun unknownCallerSystemAndOtherUsersFailOpen() {
         val p = policy(); stopped(p)
-        assertTrue(p.entry(0, target(), 11).allow)
-        assertTrue(p.entry(0, target(), 11, b.copy(installedAt = 99)).allow)
+        assertTrue(p.entry(0, target()).allow)
+        assertTrue(p.entry(0, target(), b.copy(installedAt = 99)).allow)
         val system = AppKey(0, "android", 1000, 1, "platform")
         p.setApps(listOf(a, b, c, system), 12)
-        assertTrue(p.entry(0, target(), 13, system).allow)
-        assertTrue(p.entry(10, target(), 13, b).allow)
+        assertTrue(p.entry(0, target(), system).allow)
+        assertTrue(p.entry(10, target(), b).allow)
     }
 
     @Test fun lastCardUserCloseWaitsForReviewAndExplicitStopSuccess() {
@@ -191,7 +191,7 @@ class PermissionPolicyTest {
         p.starting(a.packageName, 11)
         p.reconcile(world(), 100_000)
         assertTrue(p.isRestricted(a.packageName))
-        assertFalse(p.entry(0, target(), 100_001, b).allow)
+        assertFalse(p.entry(0, target(), b).allow)
         assertTrue(p.stops(100_501).isEmpty()) // It is still stopped; no extra force-stop.
     }
 
@@ -201,7 +201,7 @@ class PermissionPolicyTest {
             reconcile(world(task()), 100)
         }
         assertEquals(0, p.views().single().cards)
-        assertTrue(p.entry(0, target(), 101, a).allow)
+        assertTrue(p.entry(0, target(), a).allow)
         assertTrue(p.stops(100_000).isEmpty())
     }
 
@@ -219,11 +219,11 @@ class PermissionPolicyTest {
         val p = policy(); stopped(p, b)
         opened(p)
         for (kind in listOf(EntryKind.SERVICE, EntryKind.BIND, EntryKind.PROVIDER, EntryKind.BROADCAST)) {
-            assertTrue(p.entry(0, target(b, kind, "Different"), 102, a).allow)
+            assertTrue(p.entry(0, target(b, kind, "Different"), a).allow)
         }
-        assertFalse(p.entry(0, target(b), 103, c).allow)
+        assertFalse(p.entry(0, target(b), c).allow)
         val flow = p.beginFlow(a.packageName, "source", target(b), 104, observed = true)!!
-        assertTrue(p.entry(0, target(b, EntryKind.BIND, "Other"), 105, c).allow)
+        assertTrue(p.entry(0, target(b, EntryKind.BIND, "Other"), c).allow)
         assertTrue(p.extendFlow(flow, b.packageName, target(c, EntryKind.SERVICE), 106))
         assertEquals("operation", p.views().first { it.app == c }.state)
     }
@@ -237,7 +237,7 @@ class PermissionPolicyTest {
         assertFalse(p.componentRemoved("service", 103))
         assertTrue(p.liveFlowIds().isEmpty())
         assertTrue(p.stops(100_000).isEmpty())
-        assertTrue(p.entry(0, target(b), 100_001, c).allow)
+        assertTrue(p.entry(0, target(b), c).allow)
     }
 
     @Test fun pendingUserCloseWaitsForLastUnbindAndActualDestructionBeyondTimeout() {
@@ -299,7 +299,7 @@ class PermissionPolicyTest {
         p.pause(false, 100_000); p.reconcile(world(), 100_001)
         assertTrue(p.stops(100_001).isEmpty())
         assertTrue(p.systemBound(b))
-        assertTrue(p.entry(0, target(b, EntryKind.SERVICE, "Helper"), 100_002, b).allow)
+        assertTrue(p.entry(0, target(b, EntryKind.SERVICE, "Helper"), b).allow)
     }
 
     @Test fun widgetVpnAndExceptionsCancelPendingStopAndRemovalDoesNotInventOne() {
@@ -334,7 +334,7 @@ class PermissionPolicyTest {
         val p = policy(); opened(p); stopped(p, at = 200)
         p.reconcile(world(task()), 201)
         assertEquals("stopped", p.views().single().state)
-        assertFalse(p.entry(0, target(), 202, b).allow)
+        assertFalse(p.entry(0, target(), b).allow)
         p.opened(a.packageName, t1, OpenSource.ACTIVITY, 203)
         p.reconcile(world(task()), 204)
         assertEquals("card", p.views().single().state)
@@ -365,7 +365,7 @@ class PermissionPolicyTest {
         val replacement = a.copy(installedAt = 99, signer = "new")
         p.setApps(listOf(replacement, b, c), 704); p.reconcile(world(), 705)
         assertFalse(p.valid(ticket)); assertFalse(p.isRestricted(a.packageName))
-        assertTrue(p.entry(0, target(), 706, b).allow)
+        assertTrue(p.entry(0, target(), b).allow)
     }
 
     @Test fun reinstallingSourceDropsOperationWithoutStoppingOtherParticipants() {
@@ -377,11 +377,11 @@ class PermissionPolicyTest {
     @Test fun sharedUidNewSessionAndUnknownMemberBlockNativeStop() {
         val sibling = b.copy(uid = a.uid)
         val p = policy(); p.setApps(listOf(a, sibling, c), 2); opened(p)
-        assertTrue(p.sharedUidProtected(a, setOf(a.packageName, b.packageName)))
+        assertTrue(p.sharedUidBlocksEntry(a, setOf(a.packageName, b.packageName)))
         stopped(p, sibling, at = 150)
         val ticket = closing(p)
         assertTrue(p.valid(ticket, setOf(a.packageName, b.packageName)))
-        assertFalse(p.sharedUidProtected(a, setOf(a.packageName, b.packageName)))
+        assertFalse(p.sharedUidBlocksEntry(a, setOf(a.packageName, b.packageName)))
         p.starting(b.packageName, 702)
         assertFalse(p.valid(ticket, setOf(a.packageName, b.packageName)))
         assertFalse(p.valid(ticket, setOf(a.packageName, "unknown")))
@@ -526,7 +526,7 @@ class PermissionPolicyTest {
         val view = p.views().single { it.app == a }
         assertNotEquals("uncertain", view.state)
         assertEquals(0, view.cards)
-        val decision = p.entry(0, target(kind = EntryKind.BROADCAST), 11, b)
+        val decision = p.entry(0, target(kind = EntryKind.BROADCAST), b)
         assertTrue(decision.allow)
         assertFalse(decision.wouldBlock)
         assertNotEquals("task_provenance_unknown", decision.reason)
@@ -565,12 +565,12 @@ class PermissionPolicyTest {
         assertTrue(p.stops(1_000).isEmpty())
 
         // Cardless third-party caller is blocked immediately.
-        assertFalse(p.entry(0, target(a, EntryKind.PROVIDER), 10, b).allow)
+        assertFalse(p.entry(0, target(a, EntryKind.PROVIDER), b).allow)
         // System caller and active-session caller remain allowed.
-        assertTrue(p.entry(0, target(a, EntryKind.SERVICE), 11, system).allow)
+        assertTrue(p.entry(0, target(a, EntryKind.SERVICE), system).allow)
         p.opened(b.packageName, t2, OpenSource.ACTIVITY, 12)
         p.reconcile(world(task(t2, b.packageName)), 13)
-        assertTrue(p.entry(0, target(a, EntryKind.PROVIDER), 14, b).allow)
+        assertTrue(p.entry(0, target(a, EntryKind.PROVIDER), b).allow)
         // Opening the seeded app clears its restriction.
         p.opened(a.packageName, t1, OpenSource.LAUNCHER, 15)
         assertFalse(p.isRestricted(a.packageName))
@@ -666,5 +666,83 @@ class PermissionPolicyTest {
         val tickets = p.stops(62_500)
         assertEquals(setOf(a, sibling), tickets.map { it.app }.toSet())
         assertTrue(tickets.all { p.valid(it, group) })
+    }
+
+    @Test fun lostFactsDoNotTurnDormantHistoryIntoAUserClose() {
+        val p = policy()
+        p.reconcile(world(task().copy(participants = emptySet())), 2)
+        p.unknown(3)
+        p.removed(t1, a.packageName, true, 4)
+        p.reconcile(world(), 5)
+        assertTrue(p.stops(6).isEmpty())
+        assertTrue(p.stops(1000).isEmpty())
+        p.opened(a.packageName, t1, OpenSource.ACTIVITY, 1100, eligible = true)
+        p.unknown(1101)
+        p.removed(t1, a.packageName, true, 1102)
+        p.reconcile(world(), 1103)
+        p.stops(5000)
+        assertEquals("user_closed", p.stops(5500).single().reason)
+    }
+
+    @Test fun unsuccessfulStartKeepsOriginalCloseReason() {
+        val p = policy()
+        opened(p)
+        val old = closing(p)
+        p.starting(a.packageName, 800)
+        assertFalse(p.valid(old))
+        p.stops(31000)
+        assertEquals("user_closed", p.stops(31500).single().reason)
+    }
+
+    @Test fun liveUidRecheckCancelsOnlyAffectedIdleTimers() {
+        val group = setOf(a.packageName, b.packageName)
+        val cached = (group + c.packageName).associateWith { 950 }
+        for (change in 0..2) {
+            val p = policy()
+            p.setApps(listOf(a, b.copy(uid = a.uid), c), 2)
+            p.configure(rule.copy(stopIdleBackground = true), 3)
+            p.updateProcessStates(cached, emptySet(), 4, true)
+            p.stops(30004)
+            val tickets = p.stops(30504).associateBy { it.app.packageName }
+            val ticket = tickets.getValue(a.packageName)
+            assertTrue(p.recheckIdleGroup(ticket, group, cached, emptySet(), 30505))
+            val adjs = if (change == 0) cached + (b.packageName to 100) else cached
+            val notifications = when (change) { 0 -> emptySet(); 1 -> setOf(b.packageName); else -> null }
+            assertFalse(p.recheckIdleGroup(ticket, group, adjs, notifications, 30506))
+            for (pkg in group) assertFalse(p.valid(tickets.getValue(pkg), group))
+            assertTrue(p.valid(tickets.getValue(c.packageName)))
+        }
+    }
+
+    @Test fun liveSystemBindingNeedsNoShortPolling() {
+        val p = policy()
+        val target = target(b, EntryKind.BIND)
+        val flow = p.beginFlow(a.packageName, null, target, 2, systemBinding = true)!!
+        assertTrue(p.hasPendingWork())
+        assertTrue(p.bind(flow, "live", target, 3, a))
+        assertFalse(p.hasPendingWork())
+        assertTrue(p.unbind("live", 4))
+        p.beginFlow(a.packageName, null, target, 5)
+        assertTrue(p.hasPendingWork())
+    }
+
+    @Test fun staleTicketsDoNotReportSharedUidProtection() {
+        val group = setOf(a.packageName, b.packageName)
+        val changes = listOf<(PermissionPolicy) -> Unit>(
+            { it.starting(a.packageName, 703) },
+            { it.pause(true, 703) },
+            { it.configure(rule.copy(generation = 2), 703) },
+        )
+        for (change in changes) {
+            val p = policy()
+            p.setApps(listOf(a, b.copy(uid = a.uid)), 2)
+            opened(p)
+            val ticket = closing(p)
+            assertEquals(PermissionPolicy.StopCheck.VALID, p.checkStop(ticket, group))
+            p.starting(b.packageName, 702)
+            assertEquals(PermissionPolicy.StopCheck.PROTECTED, p.checkStop(ticket, group))
+            change(p)
+            assertEquals(PermissionPolicy.StopCheck.CANCELED, p.checkStop(ticket, group))
+        }
     }
 }

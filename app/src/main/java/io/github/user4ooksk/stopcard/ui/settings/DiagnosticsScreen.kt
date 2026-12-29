@@ -35,6 +35,7 @@ import io.github.user4ooksk.stopcard.ui.taskSourceLabel
 
 @Composable
 internal fun DiagnosticsScreen(viewModel: SettingsViewModel, contentPadding: PaddingValues, onBack: () -> Unit) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val module by viewModel.module.collectAsStateWithLifecycle()
     val sync by viewModel.synchronization.collectAsStateWithLifecycle()
     val errors by viewModel.backgroundErrors.collectAsStateWithLifecycle()
@@ -53,7 +54,7 @@ internal fun DiagnosticsScreen(viewModel: SettingsViewModel, contentPadding: Pad
     SettingsLayout(SettingsPage.DIAGNOSTICS, contentPadding, onBack) {
         item {
             GroupCard {
-                ModuleSummary(module, sync)
+                ModuleSummary(module, sync, settings)
                 RowMessage("配置确认", synchronizationMessage(sync) ?: when {
                     sync.generation > 0 -> "模块已确认代次 ${sync.generation}"
                     else -> "尚无配置代次回执"

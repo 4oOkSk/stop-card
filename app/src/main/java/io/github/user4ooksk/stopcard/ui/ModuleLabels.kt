@@ -39,7 +39,7 @@ fun capabilityLabel(key: String): String = when (key) {
     "cached_retention" -> "有卡进程留存"
     "extra_keep_alive" -> "减少有卡应用回收"
     "widget_bindAppWidgetId" -> "小组件绑定"
-    "widget_unbind", "widget_deleteAppWidgetId", "widget_removal" -> "小组件移除"
+    "widget_deleteAppWidgetId", "widget_removal" -> "小组件移除"
     "widget_deleteHost", "widget_deleteAllHosts" -> "移除小组件宿主"
     else -> key
 }

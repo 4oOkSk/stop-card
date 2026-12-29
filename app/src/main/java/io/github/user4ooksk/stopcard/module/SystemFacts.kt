@@ -8,7 +8,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.VpnManager
 import android.os.Binder
@@ -17,6 +16,7 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.SparseArray
 import android.view.inputmethod.InputMethodManager
+import io.github.user4ooksk.stopcard.PackageIdentities
 import io.github.user4ooksk.stopcard.policy.AppKey
 import java.security.MessageDigest
 
@@ -28,7 +28,6 @@ data class SystemFactSnapshot(
     val launcherUids: Set<Int>,
     val systemUiUid: Int,
     val homeUids: Set<Int>,
-    val stoppedPackages: Set<String> = emptySet(),
 )
 
 /** Worker-only reads. Failure is unknown; callers retain previous facts and suspend enforcement. */
@@ -36,11 +35,19 @@ class SystemFacts(private val context: Context) {
     private val pm: PackageManager
         get() = checkNotNull(context.packageManager) { "Package service unavailable" }
 
+    private val identities = PackageIdentities(context)
+
+    @Suppress("DEPRECATION")
+    fun stoppedPackages(): Set<String> = pm.getInstalledApplications(0).mapNotNullTo(HashSet()) { app ->
+        app.packageName.takeIf { app.uid in 0 until 100_000 && app.flags and ApplicationInfo.FLAG_STOPPED != 0 }
+    }
+
     fun read(): SystemFactSnapshot {
         @Suppress("DEPRECATION")
         val packages = pm.getInstalledPackages(PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_PROVIDERS)
         check(packages.isNotEmpty()) { "Empty package inventory" }
-        val apps = packages.mapNotNull { pkg -> identity(pkg)?.let { pkg.packageName to it } }.toMap()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val apps = packages.mapNotNull { pkg -> identities.identity(pkg, digest)?.let { pkg.packageName to it } }.toMap()
         // Preserve UID membership even when the member's signer or installation cannot be resolved.
         val groups = packages.mapNotNull { pkg -> pkg.applicationInfo?.uid?.takeIf { it in 0 until 100_000 }
             ?.let { it to pkg.packageName } }.groupBy({ it.first }, { it.second }).mapValues { it.value.toSet() }
@@ -102,7 +109,7 @@ class SystemFacts(private val context: Context) {
         packages.forEach { pkg ->
             pkg.providers.orEmpty().forEach { provider ->
                 val app = apps[provider.packageName] ?: return@forEach
-                val names = android.content.pm.ProviderInfo::class.java.getField("auth" + "ority").get(provider) as? String
+                val names = provider.authority
                 val component = ComponentName(provider.packageName, provider.name).flattenToString()
                 names.orEmpty().split(';').filter { it.isNotBlank() }.forEach { authorities[it] = Triple(app.packageName, app.uid, component) }
             }
@@ -113,12 +120,8 @@ class SystemFacts(private val context: Context) {
         @Suppress("DEPRECATION")
         val homeUids = pm.queryIntentActivities(home, PackageManager.MATCH_ALL)
             .mapNotNull { result -> apps[result.activityInfo?.packageName]?.uid }.toSet() + homes
-        val stoppedPackages = packages.mapNotNull { pkg ->
-            val flags = pkg.applicationInfo?.flags ?: 0
-            pkg.packageName.takeIf { pkg.packageName in apps && (flags and ApplicationInfo.FLAG_STOPPED) != 0 }
-        }.toSet()
         return SystemFactSnapshot(apps, groups,
-            reasons.mapValues { it.value.toSet() }, authorities, homes, apps["com.android.systemui"]?.uid ?: -1, homeUids, stoppedPackages)
+            reasons.mapValues { it.value.toSet() }, authorities, homes, apps["com.android.systemui"]?.uid ?: -1, homeUids)
     }
 
     private fun activeVpnPackage(manager: VpnManager): String? {
@@ -141,25 +144,8 @@ class SystemFacts(private val context: Context) {
         }
     }
 
-    fun currentIdentity(pkg: String): AppKey? {
-        @Suppress("DEPRECATION")
-        val info = try { pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES) }
-        catch (_: PackageManager.NameNotFoundException) { return null }
-        return identity(info)
-    }
-
+    fun currentIdentity(pkg: String) = identities.currentIdentity(pkg)
     fun currentGroup(uid: Int): Set<String>? = pm.getPackagesForUid(uid)?.toSet()
-
-    fun identity(pkg: PackageInfo): AppKey? {
-        val app = pkg.applicationInfo ?: return null
-        if (app.uid / 100000 != 0) return null
-        // Resource-only stubs or partially uninstalled packages without signers stay unmanaged.
-        val signatures = pkg.signingInfo?.apkContentsSigners?.takeIf { it.isNotEmpty() } ?: return null
-        val digest = signatures.map { signature ->
-            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }
-        }.sorted().joinToString(":")
-        return AppKey(0, pkg.packageName, app.uid, pkg.firstInstallTime, digest)
-    }
 
     companion object {
         val ROOT_PACKAGES = setOf("me.weishu.kernelsu", "com.topjohnwu.magisk", "io.github.vvb2060.magisk")

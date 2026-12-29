@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
+    val settings = graph.settings.loadState
     val module = graph.module.state
     val synchronization = graph.module.synchronization
     val backgroundErrors = graph.backgroundErrors
@@ -25,10 +26,6 @@ class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
 
     fun update(transform: (AppSettings) -> AppSettings) {
         changeSettings("保存设置失败") { graph.settings.update(transform) }
-    }
-
-    fun setObserveOnly(observeOnly: Boolean) {
-        update { it.copy(observeOnly = observeOnly) }
     }
 
     fun diagnostics() {
@@ -70,7 +67,7 @@ class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
             val reason = (module.value as? ModuleClient.State.Failed)?.let { moduleProblem(it.reason) }
             return "${action.title}失败：${reason ?: "请授予 Stop Card Root 权限。"}"
         }
-        val installer = RecoveryInstaller(graph.context)
+        val installer = graph.recovery
         return when (action) {
             RecoveryAction.INSTALL -> if (installer.install()) {
                 "恢复辅助已安装，请重启手机。"

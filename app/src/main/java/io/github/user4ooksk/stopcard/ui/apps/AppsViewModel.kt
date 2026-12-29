@@ -18,7 +18,10 @@ import io.github.user4ooksk.stopcard.ui.stopFeedback
 import io.github.user4ooksk.stopcard.ui.synchronizationMessage
 import java.text.Collator
 import java.util.Locale
+import io.github.user4ooksk.stopcard.ui.automaticallyProtected
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -113,11 +116,17 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     private val matching = combine(inventory, search.map { it.query.trim() }.distinctUntilChanged()) { inventory, query ->
-        val items = if (query.isBlank()) inventory.items else inventory.items.filter {
-            it.app.label.contains(query, ignoreCase = true) || it.app.packageName.contains(query, ignoreCase = true)
+        val filters = Filter.entries.associateWith { ArrayList<Item>() }
+        for (item in inventory.items) {
+            if (query.isNotBlank() && !item.app.label.contains(query, ignoreCase = true) &&
+                !item.app.packageName.contains(query, ignoreCase = true)) continue
+            filters.getValue(Filter.ALL).add(item)
+            if (item.managed) filters.getValue(Filter.MANAGED).add(item)
+            if (item.exempt) filters.getValue(Filter.EXEMPT).add(item)
+            if (item.cards > 0 || item.visible) filters.getValue(Filter.CARD).add(item)
         }
-        Matching(inventory, Filter.entries.associateWith { filter -> items.filter { it.matches(filter) } })
-    }
+        Matching(inventory, filters)
+    }.flowOn(Dispatchers.Default)
 
     private val synchronization = graph.module.synchronization
     private val protection = combine(graph.settings.settings, graph.module.state, synchronization, Protection::of)
@@ -141,10 +150,13 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
         if (search.value.expanded) search.value = Search(expanded = true, query = query)
     }
 
-    fun setAllowed(packageName: String, allowed: Boolean) {
+    fun setAllowed(app: InstalledApp, allowed: Boolean) {
         viewModelScope.launch {
             try {
-                graph.rules.setAllowed(packageName, allowed)
+                val mode = if (allowed) RuleMode.ALLOW else RuleMode.BLOCK
+                if (app.identity == null || graph.rules.decideSnapshot(listOf(app.packageName to app.identity), mode).skipped > 0) {
+                    notice.value = "应用安装身份已变化，请刷新后重试。"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -216,14 +228,16 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
         }
     }
 
-    fun stopNow(packageName: String) {
+    fun stopNow(app: InstalledApp) {
+        val packageName = app.packageName
         if (stopping.value) return
         stopping.value = true
         stopResult.value = null
         viewModelScope.launch {
             try {
-                val targets = listOf(packageName)
-                stopResult.value = StopResult(packageName, graph.stopNow(targets).stopFeedback(targets))
+                val result = if (app.identity == null) "应用安装身份已变化，请刷新后重试。"
+                    else graph.stopNow(listOf(app.identity)).stopFeedback(listOf(packageName))
+                stopResult.value = StopResult(packageName, result)
             } finally {
                 stopping.value = false
             }
@@ -241,7 +255,7 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
     private fun Item.withStatus(snapshot: ModuleState?, row: RunningApp?): Item {
         val essential = snapshot?.essentialReasons?.get(app.packageName).orEmpty()
         return copy(
-            isProtected = app.isSystem || row?.state == "essential" || essential.isNotEmpty(),
+            isProtected = app.automaticallyProtected(row, essential),
             cards = row?.cards ?: 0,
             visible = row?.visible == true,
             state = row?.state ?: "managed",
@@ -252,12 +266,6 @@ class AppsViewModel(private val graph: AppGraph) : ViewModel() {
         )
     }
 
-    private fun Item.matches(filter: Filter) = when (filter) {
-        Filter.ALL -> true
-        Filter.MANAGED -> managed
-        Filter.EXEMPT -> exempt
-        Filter.CARD -> cards > 0 || visible
-    }
 }
 
 /** Heartbeats and countdown ticks don't change the facts shown in the app list. */

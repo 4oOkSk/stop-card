@@ -28,6 +28,9 @@ jobs:
           sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
           [ -e "$ANDROID_HOME/platforms/android-37" ] || ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
 
+      - name: Check recovery scripts
+        run: for script in app/src/main/assets/recovery/*.sh; do sh -n "$script" || exit 1; done
+
       - name: Run debug unit tests with zero skips
         run: |
           command -v flock
@@ -46,7 +49,7 @@ jobs:
           PY
 
       - name: Build and verify debug and unsigned release APKs
-        run: ./gradlew :app:verifyDebugApk :app:verifyReleaseApk :testbed:assembleDebug -Pstopcard.allowUnsignedRelease=true
+        run: ./gradlew :app:lintDebug :app:verifyDebugApk :app:verifyReleaseApk :testbed:assembleDebug -Pstopcard.allowUnsignedRelease=true
 
       - uses: actions/upload-artifact@v7
         with:

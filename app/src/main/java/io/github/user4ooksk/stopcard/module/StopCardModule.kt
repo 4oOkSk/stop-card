@@ -9,8 +9,12 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
  */
 class StopCardModule : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName != "android") return
-        if (lpparam.processName != "system_server" && lpparam.processName != "android") return
-        ModuleRuntime.attach(lpparam.classLoader)
+        try {
+            if (lpparam.packageName != "android") return
+            if (lpparam.processName != "system_server" && lpparam.processName != "android") return
+            ModuleRuntime.attach(lpparam.classLoader)
+        } catch (failure: Throwable) {
+            runCatching { android.util.Log.e("StopCard", "Module initialization failed", failure) }
+        }
     }
 }

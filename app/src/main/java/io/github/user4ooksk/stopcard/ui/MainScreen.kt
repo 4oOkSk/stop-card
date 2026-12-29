@@ -9,12 +9,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -41,8 +37,8 @@ import io.github.user4ooksk.stopcard.ui.settings.SettingsPage
 
 enum class Tab(@StringRes val label: Int, val selectedIcon: ImageVector, val icon: ImageVector) {
     HOME(R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home),
-    APPS(R.string.nav_apps, Icons.Rounded.Apps, Icons.Outlined.Apps),
-    ACTIVITY(R.string.nav_activity, Icons.Rounded.History, Icons.Outlined.History),
+    APPS(R.string.nav_apps, Symbols.RoundedApps, Symbols.OutlinedApps),
+    ACTIVITY(R.string.nav_activity, Symbols.RoundedHistory, Symbols.OutlinedHistory),
     SETTINGS(R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings),
 }
 

@@ -1,6 +1,7 @@
 package io.github.user4ooksk.stopcard.module
 
 import android.os.IBinder
+import android.os.IInterface
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import io.github.user4ooksk.stopcard.policy.EntryKind
@@ -13,8 +14,24 @@ import java.util.concurrent.ConcurrentHashMap
 internal class FrameworkReflection(val loader: ClassLoader, private val sink: FrameworkCallbacks) {
     val capabilities = ConcurrentHashMap<String, HookCapability>()
     private val disabled = ConcurrentHashMap.newKeySet<String>()
-    private val fields = ConcurrentHashMap<String, Field>()
-    private val methods = ConcurrentHashMap<String, Method>()
+    private val fields = object : ClassValue<ConcurrentHashMap<String, Field>>() {
+        override fun computeValue(type: Class<*>) = ConcurrentHashMap<String, Field>()
+    }
+    private class Calls {
+        val zero = ConcurrentHashMap<String, Method>()
+        val one = ConcurrentHashMap<String, ConcurrentHashMap<Class<*>, Method>>()
+        val many = ConcurrentHashMap<Pair<String, List<Class<*>?>>, Method>()
+        val delivery = ConcurrentHashMap<Int, Delivery>()
+    }
+    private val methods = object : ClassValue<Calls>() {
+        override fun computeValue(type: Class<*>) = Calls()
+    }
+    internal data class Delivery(val scheduled: Boolean, val terminal: Boolean)
+    fun delivery(record: Any, state: Int): Delivery {
+        val cache = methods.get(record.javaClass).delivery
+        return cache[state] ?: Delivery(call(record, "deliveryStateToString", state) == "SCHEDULED",
+            call(record, "isDeliveryStateTerminal", state) == true).also { if (state in 0..63) cache[state] = it }
+    }
     val launchSource = ThreadLocal<OpenSource?>()
     val pendingObserved = ThreadLocal<Boolean?>()
     val pendingCaller = ThreadLocal<ActivityFact?>()
@@ -38,15 +55,27 @@ internal class FrameworkReflection(val loader: ClassLoader, private val sink: Fr
     }
 
     fun token(value: Any): String {
-        val binder = if (value is IBinder) value else runCatching { call(value, "asBinder") }.getOrNull() ?: value
+        val binder = when (value) {
+            is IBinder -> value
+            is IInterface -> value.asBinder() ?: value
+            else -> value
+        }
         return "${binder.javaClass.name}:${System.identityHashCode(binder)}"
     }
+
+    private enum class Save { ORIGIN, SERVICE, LAUNCH, NONE }
 
     fun hook(
         capability: String, className: String, name: String, matches: (Method) -> Boolean,
         before: ((XC_MethodHook.MethodHookParam) -> Unit)? = null,
         after: ((XC_MethodHook.MethodHookParam) -> Unit)? = null,
     ) {
+        val save = when {
+            capability in PROCESS_ORIGINS -> Save.ORIGIN
+            capability.endsWith("_context") -> Save.SERVICE
+            capability == "pending_intent" || capability == "recents_open" || capability == "shortcut_open" -> Save.LAUNCH
+            else -> Save.NONE
+        }
         val handles = ArrayList<XC_MethodHook.Unhook>()
         try {
             val type = Class.forName(className, false, loader)
@@ -56,13 +85,14 @@ internal class FrameworkReflection(val loader: ClassLoader, private val sink: Fr
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     // Save context even when a capability was disabled by an earlier invocation.
                     // The paired finally must restore an enclosing call's exact provenance.
-                    when {
-                        capability in PROCESS_ORIGINS -> param.setObjectExtra("stopcard.processOrigin", processOrigins.get())
-                        capability.endsWith("_context") -> param.setObjectExtra("stopcard.previous", serviceCalls.get())
-                        capability == "pending_intent" || capability == "recents_open" || capability == "shortcut_open" -> {
-                            param.setObjectExtra("stopcard.previous", launchSource.get())
-                            param.setObjectExtra("stopcard.pendingObserved", pendingObserved.get())
-                            param.setObjectExtra("stopcard.pendingCaller", pendingCaller.get())
+                    when (save) {
+                        Save.ORIGIN -> processOrigins.get()?.let { param.setObjectExtra("stopcard.processOrigin", it) }
+                        Save.SERVICE -> serviceCalls.get()?.let { param.setObjectExtra("stopcard.previous", it) }
+                        Save.NONE -> Unit
+                        Save.LAUNCH -> {
+                            launchSource.get()?.let { param.setObjectExtra("stopcard.previous", it) }
+                            pendingObserved.get()?.let { param.setObjectExtra("stopcard.pendingObserved", it) }
+                            pendingCaller.get()?.let { param.setObjectExtra("stopcard.pendingCaller", it) }
                         }
                     }
                     if (before != null) guarded(capability) { before(param) }
@@ -73,10 +103,11 @@ internal class FrameworkReflection(val loader: ClassLoader, private val sink: Fr
                     } finally {
                         // Restore provenance even if a capability disabled itself during entry.
                         // Nested service/PI calls must not leave trust on the Binder thread.
-                        when {
-                            capability in PROCESS_ORIGINS -> processOrigins.set(param.getObjectExtra("stopcard.processOrigin") as? ProcessOrigin)
-                            capability.endsWith("_context") -> serviceCalls.set(param.getObjectExtra("stopcard.previous") as? ServiceCall)
-                            capability == "pending_intent" || capability == "recents_open" || capability == "shortcut_open" -> {
+                        when (save) {
+                            Save.ORIGIN -> processOrigins.set(param.getObjectExtra("stopcard.processOrigin") as? ProcessOrigin)
+                            Save.SERVICE -> serviceCalls.set(param.getObjectExtra("stopcard.previous") as? ServiceCall)
+                            Save.NONE -> Unit
+                            Save.LAUNCH -> {
                                 launchSource.set(param.getObjectExtra("stopcard.previous") as? OpenSource)
                                 pendingObserved.set(param.getObjectExtra("stopcard.pendingObserved") as? Boolean)
                                 pendingCaller.set(param.getObjectExtra("stopcard.pendingCaller") as? ActivityFact)
@@ -109,43 +140,59 @@ internal class FrameworkReflection(val loader: ClassLoader, private val sink: Fr
     }
     fun names(method: Method) = method.parameterTypes.map { it.name }
 
-    fun field(instance: Any, name: String): Any? {
-        val key = "${instance.javaClass.name}#$name"
-        val f = fields[key] ?: run {
-            var type: Class<*>? = instance.javaClass
-            var result: Field? = null
-            while (type != null && result == null) {
-                val current = type
-                result = runCatching { current.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()
-                type = type.superclass
+    private fun resolveField(type: Class<*>, name: String): Field {
+        val cache = fields.get(type)
+        cache[name]?.let { return it }
+        var current: Class<*>? = type
+        while (current != null) {
+            val field = current.declaredFields.firstOrNull { it.name == name }
+            if (field != null) {
+                field.isAccessible = true
+                cache[name] = field
+                return field
             }
-            (result ?: error("Missing field $key")).also { fields[key] = it }
+            current = current.superclass
         }
-        return f.get(instance)
+        error("Missing field ${type.name}#$name")
     }
 
-    fun setField(instance: Any, name: String, value: Any) {
-        field(instance, name)
-        fields["${instance.javaClass.name}#$name"]!!.set(instance, value)
+    fun field(instance: Any, name: String): Any? = resolveField(instance.javaClass, name).get(instance)
+
+    fun setField(instance: Any, name: String, value: Any) = resolveField(instance.javaClass, name).set(instance, value)
+
+    fun call(instance: Any, name: String): Any? {
+        val cache = methods.get(instance.javaClass).zero
+        val method = cache[name] ?: resolveMethod(instance.javaClass, name, emptyArray()).also { cache[name] = it }
+        return method.invoke(instance)
+    }
+
+    fun call(instance: Any, name: String, arg: Any?): Any? {
+        val calls = methods.get(instance.javaClass).one
+        val cache = calls[name] ?: calls.computeIfAbsent(name) { ConcurrentHashMap() }
+        val key = arg?.javaClass ?: Void.TYPE
+        val method = cache[key] ?: resolveMethod(instance.javaClass, name, arrayOf(arg)).also { cache[key] = it }
+        return method.invoke(instance, arg)
     }
 
     fun call(instance: Any, name: String, vararg args: Any?): Any? {
-        val key = "${instance.javaClass.name}#$name(${args.joinToString { it?.javaClass?.name ?: "null" }})"
-        val m = methods[key] ?: run {
-            var type: Class<*>? = instance.javaClass
-            var result: Method? = null
-            while (type != null && result == null) {
-                result = type.declaredMethods.firstOrNull { method ->
-                    method.name == name && method.parameterCount == args.size && method.parameterTypes.indices.all { i ->
-                        val arg = args[i]
-                        if (arg == null) !method.parameterTypes[i].isPrimitive else boxed(method.parameterTypes[i]).isInstance(arg)
-                    }
+        val cache = methods.get(instance.javaClass).many
+        val key = name to args.map { it?.javaClass }
+        val method = cache[key] ?: resolveMethod(instance.javaClass, name, args).also { cache[key] = it }
+        return method.invoke(instance, *args)
+    }
+
+    private fun resolveMethod(type: Class<*>, name: String, args: Array<out Any?>): Method {
+        var current: Class<*>? = type
+        while (current != null) {
+            current.declaredMethods.firstOrNull { method ->
+                method.name == name && method.parameterCount == args.size && method.parameterTypes.indices.all { i ->
+                    val arg = args[i]
+                    if (arg == null) !method.parameterTypes[i].isPrimitive else boxed(method.parameterTypes[i]).isInstance(arg)
                 }
-                type = type.superclass
-            }
-            (result ?: error("Missing method $key")).apply { isAccessible = true }.also { methods[key] = it }
+            }?.let { it.isAccessible = true; return it }
+            current = current.superclass
         }
-        return m.invoke(instance, *args)
+        error("Missing method ${type.name}#$name")
     }
 
     private fun boxed(type: Class<*>): Class<*> = when (type) {

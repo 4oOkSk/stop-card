@@ -1,7 +1,5 @@
 package io.github.user4ooksk.stopcard.ui
 
-import android.content.Context
-import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -92,10 +90,5 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         main.refresh()
-    }
-
-    companion object {
-        fun intent(context: Context): Intent =
-            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 }

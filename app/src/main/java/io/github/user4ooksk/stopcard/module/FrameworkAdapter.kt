@@ -2,11 +2,18 @@ package io.github.user4ooksk.stopcard.module
 
 import io.github.user4ooksk.stopcard.policy.*
 
-data class HookCapability(val status: String, val methods: List<String> = emptyList(), val detail: String = "")
+data class HookCapability(val status: String, val methods: List<String> = emptyList(), val detail: String = "") {
+    val methodsText = methods.joinToString("\n").take(4096)
+}
 data class ActivityFact(val token: String, val packageName: String, val uid: Int, val task: TaskKey?, val visible: Boolean,
     val snapshotSeq: Long = 0, val eligible: Boolean? = null)
 data class TaskCloseFact(val task: TaskKey, val owner: String, val snapshotSeq: Long = 0)
-enum class SystemEntry { BINDING, WIDGET_BROADCAST }
+enum class SystemEntry {
+    VPN_BINDING, SYSTEM_BINDING, WIDGET_BROADCAST;
+
+    internal fun refreshRoles(alreadyProtected: Boolean) =
+        this == WIDGET_BROADCAST || this == VPN_BINDING && !alreadyProtected
+}
 data class LaunchFact(
     val source: ActivityFact?,
     val target: ActivityFact,
@@ -32,10 +39,11 @@ interface FrameworkCallbacks {
     fun notificationPosted(packageName: String)
     fun fault(capability: String, cause: Throwable)
     fun stopGuard(packageName: String): Boolean
+    fun hasPriorities(): Boolean
     fun priority(pid: Int, uid: Int, nativeAdj: Int): Int
     fun processEpoch(pid: Int): Long
     fun processChanged(pid: Int)
-    fun processStarted(packageName: String, uid: Int, pid: Int)
+    fun processStarted(packageName: String, uid: Int)
     fun processStart(packageName: String, uid: Int, processName: String, hostingType: String,
         component: String?, sourceUid: Int, sourcePackage: String?): EntryDecision
 }

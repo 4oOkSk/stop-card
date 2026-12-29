@@ -7,7 +7,6 @@ import io.github.user4ooksk.stopcard.model.RunningApp
 import io.github.user4ooksk.stopcard.policy.PermissionView
 import io.github.user4ooksk.stopcard.policy.PriorityGrant
 import io.github.user4ooksk.stopcard.policy.WakeRelations
-import io.github.user4ooksk.stopcard.policy.WorldSnapshot
 import org.json.JSONObject
 
 /** Worker-owned state and health publication. */
@@ -16,8 +15,8 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
     var recovery = "not_installed"
     var observations = 0
     var stops = 0
-    private var lastStateAt = -10_000L
-    private var lastStateSnapshot: ModuleProtocol.ModuleState? = null
+    private val publication = StatePublication()
+    fun shouldSampleState(elapsed: Long) = publication.shouldSample(elapsed)
     private var lastReadyAt = -10_000L
     private var lastReadyStatus: String? = null
 
@@ -51,7 +50,6 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
         channelReady: Boolean,
         lastError: String?,
         emergency: String?,
-        world: WorldSnapshot?,
         factsFresh: Boolean,
         facts: SystemFactSnapshot?,
         runningSampleOk: Boolean,
@@ -67,10 +65,8 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
         priorities: Collection<PriorityGrant>,
         wakeRelations: List<WakeRelations.View>,
     ) {
-        if (elapsed - lastStateAt < 250) return
-        val cards = world?.tasks.orEmpty().filter { it.key.userId == 0 }
         val apps = views.filter {
-            it.running || it.state !in setOf("managed", "essential", "exception") || it.cards > 0 || it.flows > 0 || it.visible
+            it.running || it.state !in HIDDEN || it.cards > 0 || it.flows > 0 || it.visible
         }.sortedBy {
             when {
                 it.running -> 0
@@ -78,7 +74,7 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
                 else -> 2
             }
         }
-        val roles = facts?.essential.orEmpty().filterValues { it != setOf("system_package") }.toSortedMap()
+        val roles = facts?.essential.orEmpty().filterValues { it.size != 1 || "system_package" !in it }.toSortedMap()
         val state = ModuleProtocol.ModuleState(
             versionCode = BuildConfig.VERSION_CODE,
             heartbeat = System.currentTimeMillis(),
@@ -92,14 +88,13 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
             observeOnly = config?.observeOnly != false || !channelReady,
             paused = paused || config?.enabled != true,
             lastError = lastError,
-            cards = cards.take(MAX_ROWS).map { ModuleProtocol.Card(it.key.taskId, it.owner, it.visiblePackages.isNotEmpty(), !it.eligible) },
             appsComplete = factsFresh && runningSampleOk && apps.size <= MAX_ROWS,
             essentialComplete = factsFresh && roles.size <= MAX_ROWS,
             runningSampleOk = runningSampleOk,
-            stateTruncated = apps.size > MAX_ROWS || roles.size > MAX_ROWS || cards.size > MAX_ROWS,
+            stateTruncated = apps.size > MAX_ROWS || roles.size > MAX_ROWS,
             apps = apps.take(MAX_ROWS)
                 .map { RunningApp(it.app.packageName, it.cards, it.visible, it.state == "stopped",
-                    it.stopAt?.let { due -> maxOf(0, due - elapsed) } ?: -1, it.reasons.joinToString(), it.state, running = it.running) },
+                    it.stopAt?.let { due -> maxOf(0, due - elapsed) } ?: -1, it.state, running = it.running) },
             stops = stops,
             pid = Process.myPid(), uid = Process.myUid(), sdk = Build.VERSION.SDK_INT,
             cardControl = if (ready) "active" else "degraded",
@@ -116,7 +111,7 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
             emergencyDisabled = emergency != null,
             diagnosticDetails = buildMap {
                 put("framework", "LSPosed legacy API; scoped system_server")
-                put("framework_version", runCatching { de.robv.android.xposed.XposedBridge.getXposedVersion().toString() }.getOrDefault("unknown"))
+                put("framework_version", FRAMEWORK_VERSION)
                 put("management_channel", if (channelReady) "root-owned control files; primary user; release signer matched; protocol ${ModuleProtocol.VERSION}" else "controller signer not verified; observation only")
                 put("platform", "Android ${Build.VERSION.RELEASE}; API ${Build.VERSION.SDK_INT}")
                 put("validation", "runtime signatures; device behavior requires acceptance tests")
@@ -129,36 +124,42 @@ internal class ModuleDiagnostics(private val store: ModuleStore) {
                 put("wake_relations", wakeRelations.take(32).joinToString("\n") {
                     "${it.key.source.packageName} -> ${it.key.target.packageName}; ${it.key.kind}; attempts=${it.attempts}; denied=${it.denied}; ${it.key.component.orEmpty()}"
                 })
-                hooks.forEach { (name, hook) -> put(name, hook.methods.joinToString("\n").take(4096)) }
+                hooks.forEach { (name, hook) -> put(name, hook.methodsText) }
             },
         )
-        val normalized = state.copy(heartbeat = 0, heartbeatElapsed = 0)
-        val heartbeatInterval = if (state.apps.any { it.stopInMs >= 0 }) 1_000L else 3_000L
-        if (normalized == lastStateSnapshot && elapsed - lastStateAt < heartbeatInterval) return
-        store.state(state.toTransportJson())
-        lastStateSnapshot = normalized
-        lastStateAt = elapsed
+        if (publication.accept(state, apps)) store.state(state.toTransportJson())
     }
 
-
     companion object {
+        private val FRAMEWORK_VERSION = runCatching { de.robv.android.xposed.XposedBridge.getXposedVersion().toString() }.getOrDefault("unknown")
+        private val HIDDEN = setOf("managed", "essential", "exception")
         private const val MAX_ROWS = 512
         private val WAKE = setOf("activity", "service_lookup", "service_context", "bind_context", "broadcast",
             "provider", "job", "alarm", "pending_intent", "ui_process_identity")
+    }
+}
 
-        fun batchReceipt(outcomes: Map<String, String>): String {
-            val receipt = JSONObject()
-            outcomes["<batch>"]?.let { receipt.put("<batch>", it) }
-            for ((pkg, outcome) in outcomes) {
-                if (pkg == "<batch>") continue
-                receipt.put(pkg, outcome)
-                if (receipt.toString().length > 1_950) {
-                    receipt.remove(pkg)
-                    receipt.put("<omitted>", outcomes.size - receipt.length())
-                    break
-                }
-            }
-            return receipt.toString()
-        }
+internal class StatePublication {
+    private var sampledAt = -10_000L
+    private var emittedAt = -10_000L
+    private var previous: ModuleProtocol.ModuleState? = null
+    private var deadlines = emptyMap<String, Long>()
+
+    fun shouldSample(elapsed: Long): Boolean {
+        if (elapsed - sampledAt < 250) return false
+        sampledAt = elapsed
+        return true
+    }
+
+    fun accept(state: ModuleProtocol.ModuleState, views: List<PermissionView>): Boolean {
+        val next = buildMap { for (view in views) view.stopAt?.let { put(view.app.packageName, it) } }
+        val normalized = state.copy(heartbeat = 0, heartbeatElapsed = 0,
+            apps = if (next.isEmpty()) state.apps else state.apps.map { if (it.stopInMs < 0) it else it.copy(stopInMs = 0) })
+        val interval = if (next.isEmpty()) 3_000L else 1_000L
+        if (previous == normalized && deadlines == next && state.heartbeatElapsed - emittedAt < interval) return false
+        previous = normalized
+        deadlines = next
+        emittedAt = state.heartbeatElapsed
+        return true
     }
 }

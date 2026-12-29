@@ -65,12 +65,11 @@ fun CommandOutcome.stopFeedback(packages: Collection<String>): String = when (th
 private fun commandReason(code: String): String = when (code) {
     "protected" -> "当前状态受保护"
     "stale_generation", "configuration_missing" -> "模块配置已变化"
-    "installation_changed", "identity_unknown" -> "应用安装身份已变化或无法确认"
+    "installation_changed", "identity_unknown" -> "应用安装身份已变化或无法确认，请刷新后重试"
     "observe_or_paused", "observed" -> "模块处于观察或暂停状态"
     "expired" -> "命令已过期"
     "already_processed" -> "命令已处理"
     "invalid" -> "命令无效"
-    "card_changed" -> "应用卡片状态已变化"
     "canceled" -> "停止前状态已变化"
     "failed" -> "系统停止操作失败"
     else -> code

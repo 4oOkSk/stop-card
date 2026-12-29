@@ -163,7 +163,7 @@ fun ActivityScreen(main: MainViewModel, contentPadding: PaddingValues, darkTheme
                                     when (option) {
                                         Filter.ALL -> "全部"
                                         Filter.CARD -> "划卡停止"
-                                        Filter.BLOCKED -> "后台拦截"
+                                        Filter.BLOCKED -> "后台管控"
                                         Filter.OBSERVE -> "观察"
                                         Filter.MANUAL -> "手动"
                                     }

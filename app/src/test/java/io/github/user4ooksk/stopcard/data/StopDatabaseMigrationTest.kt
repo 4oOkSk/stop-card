@@ -58,4 +58,44 @@ class StopDatabaseMigrationTest {
     }
 
     private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+
+    @Test fun bothMigrationsPreserveRulesConvertEventsAndMatchExportedSchema() {
+        val sql = mutableListOf<String>()
+        val db = Proxy.newProxyInstance(SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)) { _, method, args ->
+            check(method.name == "execSQL")
+            sql += args!![0] as String
+            null
+        } as SupportSQLiteDatabase
+        fun create(version: Int) = schema(version).flatMap { (name, entity) ->
+            val indices = entity.optJSONArray("indices")?.objects().orEmpty()
+            (listOf(entity) + indices).map { it.getString("createSql").replace("${'$'}{TABLE_NAME}", name) }
+        }
+        sql += create(1)
+        sql += "INSERT INTO rules VALUES ('legacy','ALLOW',1,NULL,12)"
+        StopDatabase.MIGRATION_1_2.migrate(db)
+        sql += "INSERT INTO rules VALUES ('app','ALLOW',1,NULL,13,0,10001,14,'signer')"
+        listOf("last_visible", "flow_finished", "review", "canceled", "manual").forEachIndexed { i, reason ->
+            sql += "INSERT INTO events(id,time,packageName,reason,sinceLeftMs,detail) VALUES ($i,10,'app','$reason',0,'d')"
+        }
+        StopDatabase.MIGRATION_2_3.migrate(db)
+        // The Linux test environment supplies Python's standard SQLite driver.
+        val script = """
+            import sqlite3, json, sys
+            actual, expected = [sqlite3.connect(':memory:') for _ in range(2)]
+            for connection, statements in zip((actual, expected), json.load(sys.stdin)):
+                for statement in statements: connection.execute(statement)
+            for table in ('rules','events'):
+                pragma = 'PRAGMA table_info(' + table + ')'
+                assert actual.execute(pragma).fetchall() == expected.execute(pragma).fetchall()
+            def indices(db):
+                return {r[1]: (r[2], db.execute('PRAGMA index_info('+r[1]+')').fetchall()) for r in db.execute('PRAGMA index_list(events)')}
+            assert indices(actual) == indices(expected) and len(indices(actual)) == 2
+            assert actual.execute('SELECT * FROM rules ORDER BY packageName').fetchall() == [('app','ALLOW',0,10001,14,'signer'),('legacy','ALLOW',None,None,None,None)]
+            assert actual.execute('SELECT * FROM events ORDER BY id').fetchall() == [(0,10,'app','card_removed','d'),(1,10,'app','card_removed','d'),(4,10,'app','manual','d')]
+        """.trimIndent()
+        val process = ProcessBuilder("python3", "-c", script).redirectErrorStream(true).start()
+        process.outputStream.bufferedWriter().use { it.write(JSONArray(listOf(sql, create(3))).toString()) }
+        assertEquals(process.inputStream.bufferedReader().readText(), 0, process.waitFor())
+    }
 }

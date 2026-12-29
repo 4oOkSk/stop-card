@@ -3,7 +3,7 @@ package io.github.user4ooksk.stopcard.ui.activity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.user4ooksk.stopcard.AppGraph
-import io.github.user4ooksk.stopcard.data.EventsRepository
+import io.github.user4ooksk.stopcard.ui.activity.ActivityViewModel.Filter
 import io.github.user4ooksk.stopcard.model.StopEvent
 import io.github.user4ooksk.stopcard.model.StopReason
 import io.github.user4ooksk.stopcard.model.isStop
@@ -47,7 +47,7 @@ class ActivityViewModel(private val graph: AppGraph) : ViewModel() {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val recentEvents = dayStarts().flatMapLatest { today ->
-        val cutoff = minOf(daysBefore(today, 6), System.currentTimeMillis() - EventsRepository.RETENTION_MS)
+        val cutoff = activityCutoff(today)
         graph.events.since(cutoff).map { events -> today to events }
     }
 
@@ -80,11 +80,14 @@ class ActivityViewModel(private val graph: AppGraph) : ViewModel() {
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), State())
 
-    private fun StopEvent.filter(): Filter? = when (reason) {
-        StopReason.CARD_REMOVED, StopReason.LAST_VISIBLE, StopReason.FLOW_FINISHED -> Filter.CARD
-        StopReason.BLOCKED, StopReason.CLOSED_APP_RESTARTED -> Filter.BLOCKED
-        StopReason.OBSERVE -> Filter.OBSERVE
-        StopReason.MANUAL -> Filter.MANUAL
-        else -> null
-    }
+}
+
+internal fun activityCutoff(today: Long) = daysBefore(today, 6)
+
+internal fun StopEvent.filter(): Filter? = when (reason) {
+    StopReason.CARD_REMOVED -> Filter.CARD
+    StopReason.BLOCKED, StopReason.UNLICENSED_RUNNING, StopReason.CLOSED_APP_RESTARTED -> Filter.BLOCKED
+    StopReason.OBSERVE -> Filter.OBSERVE
+    StopReason.MANUAL -> Filter.MANUAL
+    else -> null
 }

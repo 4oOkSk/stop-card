@@ -17,6 +17,23 @@ import java.util.concurrent.TimeUnit
 class ModuleStoreTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun rootDirectoryRequiresStickyBitAndCommandDirectoryRequiresExactMode() {
+        val shared = ModuleProtocol.DIR
+        val commands = ModuleProtocol.COMMAND_DIR
+        assertTrue(ModuleStore.safeDirectory(shared, 0, 1000, "1770".toInt(8)))
+        assertTrue(ModuleStore.safeDirectory(commands, 0, 1000, "770".toInt(8)))
+        assertFalse(ModuleStore.safeDirectory(shared, 0, 1000, "770".toInt(8)))
+        assertFalse(ModuleStore.safeDirectory(shared, 0, 1000, "1750".toInt(8)))
+        assertFalse(ModuleStore.safeDirectory(shared, 0, 1000, "3770".toInt(8)))
+        assertFalse(ModuleStore.safeDirectory(commands, 0, 1000, "1770".toInt(8)))
+        for (path in listOf(shared, commands)) {
+            val mode = (if (path == shared) "1770" else "770").toInt(8)
+            assertFalse(ModuleStore.safeDirectory(path, 1000, 1000, mode))
+            assertFalse(ModuleStore.safeDirectory(path, 0, 0, mode))
+            assertFalse(ModuleStore.safeDirectory(path, 0, 1000, mode or 1))
+        }
+    }
+
     private class Queue(private val limit: Int = Int.MAX_VALUE) : Executor {
         private val pending = ArrayDeque<Runnable>()
 
@@ -145,7 +162,7 @@ class ModuleStoreTest {
     }
 
     @Test fun cleanTempFilesNeverFollowsOrRemovesSymbolicLinks() {
-        assumeTrue(System.getProperty("os.name").contains("Linux"))
+        assumeTrue(System.getProperty("os.name").orEmpty().contains("Linux"))
         val dir = folder.newFolder("stop_card_links")
         val target = folder.newFile("target.json").apply {
             writeText("keep")
@@ -158,5 +175,26 @@ class ModuleStoreTest {
 
         assertTrue(Files.exists(symlink, java.nio.file.LinkOption.NOFOLLOW_LINKS))
         assertTrue(target.exists())
+    }
+
+    @Test fun maintenanceRewritesOnlyAfterRemovingExpiredTornOrExcessLines() {
+        val events = Queue()
+        val file = File(folder.root, "events.jsonl")
+        val now = TimeUnit.DAYS.toMillis(10)
+        var writes = 0
+        val store = ModuleStore({ error(it) }, folder.root, Queue(), events, { now },
+            rewriteEvents = { target, text -> writes++; target.writeText(text) })
+        fun row(id: Long, time: Long = now) = ModuleProtocol.Event(id, time, "a", "manual", "记录").toJson().toString() + "\n"
+        file.writeText(row(1))
+        store.maintenance(0); events.drain()
+        assertEquals(0, writes)
+        file.appendText(row(2, 1) + "{")
+        store.maintenance(60000); events.drain()
+        assertEquals(row(1), file.readText())
+        file.appendText((2L..801L).joinToString("") { row(it) })
+        store.maintenance(120000); events.drain()
+        assertEquals(800, file.readLines().size)
+        store.maintenance(180000); events.drain()
+        assertEquals(2, writes)
     }
 }

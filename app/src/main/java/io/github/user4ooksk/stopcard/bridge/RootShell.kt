@@ -8,7 +8,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.security.MessageDigest
+import io.github.user4ooksk.stopcard.sha256Hex
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -31,7 +31,7 @@ class RootShell internal constructor(private val start: (String) -> Process) {
     }
 
     sealed interface FileRead {
-        data class Content(val text: String) : FileRead
+        data class Content(val text: String, val boot: String? = null, val pid: Int? = null) : FileRead
         data object Missing : FileRead
         data class TimedOut(val result: Result) : FileRead
         data class Failed(val result: Result) : FileRead
@@ -72,21 +72,21 @@ class RootShell internal constructor(private val start: (String) -> Process) {
                 }
             }, name).apply { isDaemon = true; start() }
 
-            val readers = listOf(
+            val workers = mutableListOf(
                 worker("stop-card-root-stdout") { stdout.drain(process.inputStream) },
                 worker("stop-card-root-stderr") { stderr.drain(process.errorStream) },
             )
-            val writer = worker("stop-card-root-stdin") {
-                process.outputStream.use { if (stdin != null) it.write(stdin) }
-            }
             try {
+                if (stdin == null) {
+                    try { process.outputStream.close() } catch (e: IOException) { failure.compareAndSet(null, e) }
+                } else workers += worker("stop-card-root-stdin") { process.outputStream.use { it.write(stdin) } }
                 val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
                 val exited = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-                for (thread in readers + writer) {
+                for (thread in workers) {
                     val left = deadline - System.nanoTime()
                     if (exited && left > 0) TimeUnit.NANOSECONDS.timedJoin(thread, left)
                 }
-                val timedOut = !exited || (readers + writer).any { it.isAlive }
+                val timedOut = !exited || workers.any { it.isAlive }
                 val code = if (timedOut) -1 else process.exitValue()
                 val streamFailure = failure.get()
                 // A command rejecting its input can close stdin before consuming the payload.
@@ -103,7 +103,12 @@ class RootShell internal constructor(private val start: (String) -> Process) {
             }
         }
 
-    suspend fun readFile(path: String, maxBytes: Int = MAX_FILE_BYTES, timeoutMs: Long = 8_000): FileRead {
+    suspend fun readFile(path: String, maxBytes: Int = MAX_FILE_BYTES, timeoutMs: Long = 8_000): FileRead =
+        read(path, maxBytes, timeoutMs, withAgent = false)
+
+    internal suspend fun readState(): FileRead = read(ModuleProtocol.STATE, MAX_FILE_BYTES, 8_000, withAgent = true)
+
+    private suspend fun read(path: String, maxBytes: Int, timeoutMs: Long, withAgent: Boolean): FileRead {
         require(maxBytes in 1..MAX_FILE_BYTES)
         val target = quote(path)
         val shared = path.startsWith("${ModuleProtocol.DIR}/")
@@ -124,15 +129,29 @@ class RootShell internal constructor(private val start: (String) -> Process) {
             test -f /proc/${'$'}$/fd/0 || exit 73
             head -c ${maxBytes + 1}
         """ else "head -c ${maxBytes + 1} $target"
+        val agent = if (withAgent) """
+            sc_boot=${'$'}(cat /proc/sys/kernel/random/boot_id) || exit 73
+            sc_pid=${'$'}(pidof system_server) || sc_pid=
+            printf '%s\n%s\n' "${'$'}sc_boot" "${'$'}{sc_pid%% *}" || exit 73
+        """ else ""
         val result = execute("""
             $parent
             test ! -L $target || exit 73
             test -e $target || exit 66
             test -f $target && test -r $target || exit 73
+            $agent
             $read
-        """.trimIndent(), null, timeoutMs, maxBytes)
+        """.trimIndent(), null, timeoutMs, maxBytes + if (withAgent) 128 else 0)
         return when {
             result.timedOut -> FileRead.TimedOut(result)
+            result.ok && withAgent -> {
+                val parts = result.output.split('\n', limit = 3)
+                when {
+                    parts.size != 3 -> FileRead.Failed(result.copy(code = 73))
+                    parts[2].toByteArray().size > maxBytes -> FileRead.Failed(result.copy(truncated = true))
+                    else -> FileRead.Content(parts[2], parts[0], parts[1].toIntOrNull())
+                }
+            }
             result.ok -> FileRead.Content(result.output)
             result.code == 66 && !result.truncated -> FileRead.Missing
             else -> FileRead.Failed(result)
@@ -247,8 +266,7 @@ class RootShell internal constructor(private val start: (String) -> Process) {
 
         internal fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
-        private fun digest(text: String) = MessageDigest.getInstance("SHA-256")
-            .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        private fun digest(text: String) = sha256Hex(text.toByteArray())
 
         private fun prepareSharedDirectory(base: String) = """
             set -eu

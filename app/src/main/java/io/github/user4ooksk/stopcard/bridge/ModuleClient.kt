@@ -5,7 +5,8 @@ import android.os.SystemClock
 import android.util.Log
 import io.github.user4ooksk.stopcard.BuildConfig
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
-import io.github.user4ooksk.stopcard.module.SystemFacts
+import io.github.user4ooksk.stopcard.PackageIdentities
+import io.github.user4ooksk.stopcard.policy.AppKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,7 +25,12 @@ import org.json.JSONObject
 import java.io.IOException
 
 /** App-side client for system_server's control files, state, and event log. */
-class ModuleClient(private val context: Context, private val scope: CoroutineScope) {
+class ModuleClient(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val root: RootShell,
+    private val identities: PackageIdentities,
+) {
     enum class FailureReason {
         PRIMARY_USER_ONLY, STATE_MISSING, READ_TIMEOUT, READ_FAILED, PARSE_FAILED,
         VERSION_MISMATCH, DIFFERENT_BOOT, STALE_HEARTBEAT, DIFFERENT_AGENT,
@@ -58,8 +64,6 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
 
     internal data class ResumeConfirmation(val config: ModuleProtocol.Config, val agent: ModuleProtocol.ModuleState)
 
-    private val root = RootShell()
-    private val identities = SystemFacts(context)
     private val preferences = context.getSharedPreferences("module_sync", Context.MODE_PRIVATE)
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
     private val refreshMutex = Mutex()
@@ -114,14 +118,18 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
     suspend fun diagnostics(): String {
         val state = when (val result = root.readFile(ModuleProtocol.STATE)) {
             RootShell.FileRead.Missing -> "模块状态文件不存在"
-            is RootShell.FileRead.Content -> runCatching { JSONObject(result.text).toString(2) }.getOrDefault(result.text)
+            is RootShell.FileRead.Content -> withContext(Dispatchers.Default) {
+                runCatching { JSONObject(result.text).toString(2) }.getOrDefault(result.text)
+            }
             is RootShell.FileRead.Failed -> result.result.diagnostic()
             is RootShell.FileRead.TimedOut -> result.result.diagnostic()
         }
         return root.diagnostics() + "\n" + state
     }
 
-    suspend fun refresh(forceRoot: Boolean = false) {
+    suspend fun refresh(forceRoot: Boolean = false) = refreshState(forceRoot, null)
+
+    private suspend fun refreshState(forceRoot: Boolean, agent: ModuleProtocol.ModuleState?) {
         refreshMutex.withLock {
             val last = when (val current = state.value) {
                 is State.Connected -> current.module
@@ -129,7 +137,7 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
                 else -> null
             }
             val next = try {
-                withContext(Dispatchers.IO) { sampleState(forceRoot, last) }
+                withContext(Dispatchers.IO) { sampleState(forceRoot, last, agent) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -149,35 +157,33 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
         }
     }
 
-    private suspend fun sampleState(forceRoot: Boolean, last: ModuleProtocol.ModuleState?): State {
+    private suspend fun sampleState(forceRoot: Boolean, last: ModuleProtocol.ModuleState?, agent: ModuleProtocol.ModuleState?): State {
         if (!primaryUser) return State.Failed(FailureReason.PRIMARY_USER_ONLY, "模块仅支持主用户空间")
         val access = root.probe(forceRoot)
         _rootAvailable.value = access.ok && access.output.trim() == "0"
         if (access.timedOut) return State.Failed(FailureReason.READ_TIMEOUT, access.diagnostic(), last)
         if (!rootAvailable.value) return State.NoRoot
 
-        val text = when (val read = root.readFile(ModuleProtocol.STATE)) {
+        val sample = when (val read = if (agent == null) root.readState() else root.readFile(ModuleProtocol.STATE)) {
             RootShell.FileRead.Missing -> return State.Failed(FailureReason.STATE_MISSING, "模块状态文件不存在；确认 LSPosed 已启用并重启", last)
             is RootShell.FileRead.TimedOut -> return State.Failed(FailureReason.READ_TIMEOUT, read.result.diagnostic(), last)
             is RootShell.FileRead.Failed -> return State.Failed(FailureReason.READ_FAILED, read.result.diagnostic(), last)
-            is RootShell.FileRead.Content -> read.text
+            is RootShell.FileRead.Content -> read
         }
-        val json = runCatching { JSONObject(text) }.getOrNull()
+        val json = runCatching { JSONObject(sample.text) }.getOrNull()
         val protocol = json?.opt("protocol")
         if (protocol is Int && protocol != ModuleProtocol.VERSION) {
             return State.Failed(FailureReason.VERSION_MISMATCH, "模块协议版本不匹配，请重启以加载当前版本", last)
         }
-        val module = ModuleProtocol.ModuleState.fromJson(text)
+        val module = json?.let { ModuleProtocol.ModuleState.fromJson(it) }
             ?: return State.Failed(FailureReason.PARSE_FAILED, "模块状态文件无法解析", last)
         if (module.versionCode != BuildConfig.VERSION_CODE) {
             return State.Failed(FailureReason.VERSION_MISMATCH, "模块版本不匹配，请重启以加载当前版本", module)
         }
-        val agent = root.exec("set -e; cat /proc/sys/kernel/random/boot_id; pidof system_server", timeoutMs = 2_000)
-        if (agent.timedOut) return State.Failed(FailureReason.READ_TIMEOUT, agent.diagnostic(), module)
-        val boot = agent.output.lineSequence().firstOrNull()?.trim().orEmpty()
-        val sysPid = agent.output.lineSequence().drop(1).firstOrNull()?.trim()?.substringBefore(' ')?.toIntOrNull()
-        if (boot.isBlank()) return State.Failed(FailureReason.READ_FAILED, "无法读取当前开机标识：${agent.diagnostic()}", module)
-        if (!agent.ok || sysPid == null || sysPid <= 0) {
+        val boot = agent?.bootId ?: sample.boot
+        val sysPid = agent?.pid ?: sample.pid
+        if (boot.isNullOrBlank()) return State.Failed(FailureReason.READ_FAILED, "无法读取当前开机标识", module)
+        if (sysPid == null || sysPid <= 0) {
             return State.Failed(FailureReason.DIFFERENT_AGENT, "无法确认当前系统进程身份", module)
         }
         return when (ModuleProtocol.stateIssue(module, boot, SystemClock.elapsedRealtime(), BuildConfig.VERSION_CODE, expectedPid = sysPid)) {
@@ -193,21 +199,29 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
             try {
                 check(!synchronization.value.reloadRequired) { RELOAD_MESSAGE }
                 check(primaryUser && root.available()) { "需要主用户 Root 授权" }
+                // Root may become available before the first version/boot/PID sample completes.
+                checkVersion(state.value)
+                if (state.value !is State.Connected) refresh()
+                checkVersion(state.value)
                 val text = root.readFile(ModuleProtocol.CONFIG, ModuleProtocol.MAX_CONFIG_BYTES).contentOrNull()
-                val previous = text?.let { ModuleProtocol.Config.fromJson(it) ?: error("系统配置无效") }
+                val previous = text?.let { ModuleProtocol.Config.fromJson(it) }
+                check(previous == null || previous.selfPackage == context.packageName) { "系统配置无效" }
+                val legacy = if (previous == null) text else null
                 val known = preferences.getLong(GENERATION, 0)
                 val connected = (state.value as? State.Connected)?.module
                 val loaded = connected?.configGeneration?.takeIf { connected.configLoaded } ?: 0
                 val disk = previous?.configGeneration ?: 0
                 val expected = maxOf(known, config.configGeneration)
                 val desired = config.copy(configGeneration = expected)
-                if (maxOf(disk, loaded) > expected && previous?.copy(configGeneration = 0) != config.copy(configGeneration = 0)) {
+                if (legacy == null && maxOf(disk, loaded) > expected && previous?.copy(configGeneration = 0) != config.copy(configGeneration = 0)) {
                     flagReload(RELOAD_MESSAGE)
                     return@withContext null
                 }
-                val next = ModuleProtocol.nextConfig(previous, disk, loaded, desired)
+                val next = if (legacy == null) ModuleProtocol.nextConfig(previous, disk, loaded, desired)
+                    else upgradeLegacy(desired, legacy, context.packageName, loaded, state.value)
                 _synchronization.value = Synchronization(pending = true, generation = next.configGeneration)
                 if (next != previous) {
+                    checkVersion(state.value)
                     val write = root.writeConfiguration(next.toJson(), text)
                     if (write.code == 74) {
                         flagReload(RELOAD_MESSAGE)
@@ -279,14 +293,14 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
     suspend fun readEvents(afterId: Long): List<ModuleProtocol.Event> = withContext(Dispatchers.IO) {
         if (!primaryUser) return@withContext emptyList()
         val text = root.readFull(ModuleProtocol.EVENTS).contentOrNull() ?: return@withContext emptyList()
-        ModuleProtocol.Event.listFromJsonLines(text).filter { it.id > afterId }
+        ModuleProtocol.Event.listFromJsonLines(text, afterId)
     }
 
-    suspend fun stopNow(packages: Collection<String>): CommandOutcome = submitCommand(packages)
+    suspend fun stopNow(packages: Collection<AppKey>): CommandOutcome = submitCommand(packages)
 
     suspend fun clearModuleLog(): CommandOutcome = submitCommand(clearLog = true)
 
-    private suspend fun submitCommand(packages: Collection<String> = emptyList(), clearLog: Boolean = false): CommandOutcome = commandMutex.withLock {
+    private suspend fun submitCommand(packages: Collection<AppKey> = emptyList(), clearLog: Boolean = false): CommandOutcome = commandMutex.withLock {
         try {
             withContext(Dispatchers.IO) { sendAndAwait(packages, clearLog) }
         } catch (e: CancellationException) {
@@ -296,17 +310,19 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
         }
     }
 
-    private suspend fun sendAndAwait(packages: Collection<String>, clearLog: Boolean): CommandOutcome {
+    private suspend fun sendAndAwait(packages: Collection<AppKey>, clearLog: Boolean): CommandOutcome {
         refresh()
         val agent = (state.value as? State.Connected)?.module ?: return CommandOutcome.Rejected("模块未连接")
         val generation = if (clearLog) agent.configGeneration else agent.appliedGeneration
         if (!agent.configLoaded || generation <= 0 || (!clearLog && (agent.paused || agent.observeOnly))) {
             return CommandOutcome.Rejected("模块当前状态无法执行此命令")
         }
-        val targets = packages.distinct()
+        val keys = packages.toSet()
+        val targets = keys.map { it.packageName }
         if (!clearLog && targets.size !in 1..512) return CommandOutcome.Rejected("停止命令需要 1 至 512 个应用")
-        val keys = targets.mapNotNullTo(HashSet(), identities::currentIdentity)
-        if (keys.size != targets.size) return CommandOutcome.Rejected("目标应用的安装身份已变化")
+        if (!matchesInstallations(keys, identities::currentIdentity)) {
+            return CommandOutcome.Rejected("目标应用的安装身份已变化，请刷新后重试")
+        }
         val id = maxOf(commandId + 1, SystemClock.elapsedRealtimeNanos())
         commandId = id
         val command = ModuleProtocol.Command(
@@ -323,8 +339,12 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
         return withTimeoutOrNull(COMMAND_CONFIRM_MS) {
             var outcome: CommandOutcome? = null
             while (outcome == null) {
-                refresh()
-                val current = (state.value as? State.Connected)?.module
+                refreshState(false, agent)
+                val sampled = state.value
+                val current = (sampled as? State.Connected)?.module
+                if (sampled is State.Failed && (sampled.reason == FailureReason.DIFFERENT_BOOT || sampled.reason == FailureReason.DIFFERENT_AGENT)) {
+                    outcome = CommandOutcome.Failed("模块进程已更换，无法确认命令结果", id)
+                }
                 if (current != null) {
                     if (current.bootId != agent.bootId || current.pid != agent.pid) {
                         outcome = CommandOutcome.Failed("模块进程已更换，无法确认命令结果", id)
@@ -336,18 +356,6 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
             }
             outcome
         } ?: CommandOutcome.TimedOut(id)
-    }
-
-    private fun receipt(id: Long, raw: String): CommandOutcome? = when {
-        raw == "clearing" -> null
-        raw == "cleared" -> CommandOutcome.Completed(id, raw)
-        raw == "failed" -> CommandOutcome.Failed("模块日志清除失败", id)
-        raw.startsWith("{") -> {
-            val json = JSONObject(raw)
-            val outcomes = json.keys().asSequence().filter { it != "<omitted>" }.associateWith { json.getString(it) }
-            CommandOutcome.Completed(id, raw, outcomes, json.optInt("<omitted>"))
-        }
-        else -> CommandOutcome.Rejected(raw, id)
     }
 
     private fun ModuleProtocol.ModuleState.confirmedGeneration(): Long = when {
@@ -364,7 +372,48 @@ class ModuleClient(private val context: Context, private val scope: CoroutineSco
         is RootShell.FileRead.TimedOut -> throw IOException(result.diagnostic())
     }
 
-    private companion object {
+    internal companion object {
+        private fun checkVersion(state: State) {
+            check(state !is State.Failed || state.reason != FailureReason.VERSION_MISMATCH) { "模块版本不匹配，请重启后打开应用" }
+        }
+
+        private fun legacyGeneration(text: String, self: String): Long = runCatching {
+            val parser = org.json.JSONTokener(text)
+            val document = parser.nextValue() as JSONObject
+            require(parser.nextClean() == '\u0000' && document.get("protocol") == 2)
+            require(document.get("selfPackage") == self && document.get("userId") == 0)
+            // Verify the complete old envelope, including every installation identity.
+            val validated = ModuleProtocol.Config.fromJson(document.put("protocol", ModuleProtocol.VERSION).toString())
+            requireNotNull(validated).configGeneration
+        }.getOrElse { error("系统配置无效") }
+
+        internal fun upgradeLegacy(desired: ModuleProtocol.Config, text: String, self: String, loaded: Long, state: State): ModuleProtocol.Config {
+            checkVersion(state)
+            val oldGen = legacyGeneration(text, self)
+            check(state is State.Connected) { "等待当前版本模块连接后升级配置" }
+            val latest = maxOf(desired.configGeneration, oldGen, loaded)
+            check(latest in 1 until Long.MAX_VALUE) { "系统配置无效" }
+            return desired.copy(configGeneration = latest + 1)
+        }
+
+        internal fun matchesInstallations(keys: Set<AppKey>, current: (String) -> AppKey?): Boolean =
+            keys.all { it == current(it.packageName) }
+
+        internal fun receipt(id: Long, raw: String): CommandOutcome? = when {
+            raw == "clearing" -> null
+            raw == "cleared" -> CommandOutcome.Completed(id, raw)
+            raw == "failed" -> CommandOutcome.Failed("模块日志清除失败", id)
+            raw.startsWith("{") -> runCatching {
+                val parser = org.json.JSONTokener(raw)
+                val json = parser.nextValue() as JSONObject
+                require(parser.nextClean() == '\u0000')
+                val outcomes = json.keys().asSequence().filter { it != "<omitted>" }.associateWith { json.getString(it) }
+                CommandOutcome.Completed(id, raw, outcomes, json.optInt("<omitted>"))
+            }.getOrNull()
+            else -> CommandOutcome.Rejected(raw, id)
+        }
+
+
         const val TAG = "StopCard/ModuleClient"
         const val GENERATION = "generation"
         const val RELOAD_REQUIRED = "reload_required"

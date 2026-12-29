@@ -30,12 +30,13 @@ class ModuleProblemTest {
         assertTrue(moduleProblem("running:SecurityException").contains("采样运行状态"))
         assertTrue(moduleProblem("control:IOException").contains("系统控制通道"))
         assertTrue(moduleProblem("storage:queue_full").contains("存储空间"))
+        assertTrue(moduleProblem("unlock_observer:SecurityException").contains("系统状态监听"))
         assertEquals(moduleProblem(null), moduleProblem("Root 配置异常、版本不同或心跳过期"))
     }
 
     @Test fun `current force-stop and widget hooks have user facing labels`() {
         assertEquals("系统提交强停前复核", capabilityLabel("force_stop_commit"))
-        assertEquals("小组件移除", capabilityLabel("widget_unbind"))
+        assertEquals("小组件移除", capabilityLabel("widget_removal"))
         assertEquals("小组件移除", capabilityLabel("widget_deleteAppWidgetId"))
     }
 }

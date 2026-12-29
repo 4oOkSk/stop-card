@@ -2,7 +2,6 @@ package io.github.user4ooksk.stopcard.data
 
 import io.github.user4ooksk.stopcard.data.db.EventDao
 import io.github.user4ooksk.stopcard.data.db.EventEntity
-import io.github.user4ooksk.stopcard.data.db.PackageCount
 import io.github.user4ooksk.stopcard.model.StopReason
 import io.github.user4ooksk.stopcard.model.isStop
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
@@ -68,13 +67,9 @@ class EventsRepositoryTest {
         }
         override fun observeSince(since: Long) = records.map { list -> list.filter { it.time >= since } }
         override fun observeRecent(limit: Int) = records.map { it.sortedByDescending { row -> row.time }.take(limit) }
-        override fun observeCounts(since: Long) = records.map { list ->
-            list.filter { it.time >= since && StopReason.of(it.reason).isStop }.groupBy { it.packageName }.map { (pkg, events) ->
-                PackageCount(pkg, events.size, events.maxOf { it.time })
-            }
+        override fun observeStopCountForPackage(packageName: String, since: Long) = records.map { list ->
+            list.count { it.packageName == packageName && it.time >= since && StopReason.of(it.reason).isStop }
         }
-        override fun observeStopCountForPackage(packageName: String, since: Long) =
-            observeCounts(since).map { list -> list.firstOrNull { it.packageName == packageName }?.count ?: 0 }
         override fun observeForPackage(packageName: String, limit: Int) = records.map { list ->
             list.filter { it.packageName == packageName }.sortedByDescending { it.time }.take(limit)
         }

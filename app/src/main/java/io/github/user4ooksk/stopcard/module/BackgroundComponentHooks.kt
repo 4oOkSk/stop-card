@@ -122,7 +122,8 @@ internal class BackgroundComponentHooks(
                         action == "android.content.SyncAdapter"
                 else -> false
             }
-            val decision = if (systemBinding) sink.entry(0, target, context.uid, context.source, systemEntry = SystemEntry.BINDING)
+            val decision = if (systemBinding) sink.entry(0, target, context.uid, context.source, systemEntry =
+                if (permission == android.Manifest.permission.BIND_VPN_SERVICE) SystemEntry.VPN_BINDING else SystemEntry.SYSTEM_BINDING)
                 else entry(info.uid / 100000, target, context.uid, context.source)
             if (!decision.allow) {
                 // Both callers check res == null before creating AppBindRecord/ConnectionRecord:
@@ -154,8 +155,9 @@ internal class BackgroundComponentHooks(
             it.returnType == Int::class.javaPrimitiveType && reflection.names(it).firstOrNull() == "com.android.server.am.ConnectionRecord"
         }, after = { p ->
             val conn = p.args[0] ?: return@hook
-            lifetimes.ended(reflection.token(conn))
-            sink.binding(reflection.token(conn), null, CallTarget("", kind = EntryKind.BIND), false)
+            val id = reflection.token(conn)
+            lifetimes.ended(id)
+            sink.binding(id, null, CallTarget("", kind = EntryKind.BIND), false)
         })
         // bringDownServiceLocked only schedules onDestroy. Release after Android processes the
         // completion (also used when the hosting process dies), never while onDestroy is running.
@@ -265,13 +267,15 @@ internal class BackgroundComponentHooks(
             val target = CallTarget(pkg, component, EntryKind.BROADCAST)
             val intent = reflection.field(record, "intent") as? Intent ?: return@hook
             val widget = callerUid == 1000 && callerPackage == "android" && info != null &&
-                intent.component == ComponentName(pkg, info.name) && intent.action in WIDGET_ACTIONS
+                intent.action in WIDGET_ACTIONS && intent.component == ComponentName(pkg, info.name)
             val decision = sink.entry(uid / 100000, target,
                 callerUid, callerPackage, origin?.observed == true,
                 if (widget) SystemEntry.WIDGET_BROADCAST else null)
             if (!decision.allow) p.result = "Stop Card: no runtime permission"
-            else if (sink.component(reflection.token(record), callerPackage, target, true))
-                lifetimes.started(reflection.token(record), record, Kind.BROADCAST)
+            else {
+                val token = reflection.token(record)
+                if (sink.component(token, callerPackage, target, true)) lifetimes.started(token, record, Kind.BROADCAST)
+            }
             // The native queue consumes this reason in both cold and warm dispatch,
             // sets DELIVERY_SKIPPED, and advances completion/timeout state itself.
         })
@@ -299,17 +303,20 @@ internal class BackgroundComponentHooks(
             val pkg = info?.packageName ?: reflection.field(receiver, "packageName") as? String ?: return@hook
             val name = info?.let { ComponentName(it.packageName, it.name).flattenToString() }
             // Release ROMs can strip the compile-time constants; use the record's native names.
-            val scheduled = reflection.call(r, "deliveryStateToString", state) == "SCHEDULED"
-            val terminal = reflection.call(r, "isDeliveryStateTerminal", state) == true
-            if (uid / 100_000 == 0 && (scheduled || (terminal && reflection.call(r, "deliveryStateToString", previous) == "SCHEDULED"))) {
-                val id = "${reflection.token(r)}:$index"
+            val (scheduled, terminal) = reflection.delivery(r, state)
+            val track = uid / 100_000 == 0 && (scheduled || (terminal && reflection.delivery(r, previous).scheduled))
+            val complete = terminal && reflection.field(r, "terminalCount") == receivers.size
+            if (!track && !complete) return@hook
+            val token = reflection.token(r)
+            if (track) {
+                val id = "$token:$index"
                 if (terminal) lifetimes.ended(id)
                 if (sink.component(id, reflection.field(r, "callerPackage") as? String, CallTarget(pkg, name, EntryKind.BROADCAST), !terminal))
                     lifetimes.started(id, r, Kind.BROADCAST, index)
             }
-            if (terminal && reflection.field(r, "terminalCount") == receivers.size) {
+            if (complete) {
                 // An ordered broadcast may have no scheduled receiver between two deliveries.
-                finished(reflection.token(r))
+                finished(token)
                 synchronized(broadcastOrigins) { broadcastOrigins.remove(r) }
             }
         })
@@ -335,8 +342,9 @@ internal class BackgroundComponentHooks(
             val target = p.getObjectExtra("stopcard.provider") as? CallTarget ?: return@hook
             val source = p.getObjectExtra("stopcard.source") as? String
             val connection = if (!p.hasThrowable()) p.result?.let { reflection.field(it, "connection") } else null
-            if (sink.component(connection?.let(reflection::token) ?: "provider_failed", source, target, connection != null) && connection != null)
-                lifetimes.started(reflection.token(connection), connection, Kind.PROVIDER)
+            val id = connection?.let(reflection::token) ?: "provider_failed"
+            if (sink.component(id, source, target, connection != null) && connection != null)
+                lifetimes.started(id, connection, Kind.PROVIDER)
         })
         reflection.hook("provider_finish", "com.android.server.am.ContentProviderHelper", "handleProviderRemoval", {
             it.returnType == Void.TYPE && reflection.names(it) == listOf("com.android.server.am.ContentProviderConnection", "boolean", "boolean")
@@ -440,7 +448,7 @@ internal class BackgroundComponentHooks(
                         }
                 }, sink::activityFinished)
                 lifetimes.review(Kind.BROADCAST, tracked, { record, receiver ->
-                    if (receiver >= 0) !((reflection.call(record, "isDeliveryStateTerminal", (reflection.field(record, "delivery") as IntArray)[receiver])) as Boolean)
+                    if (receiver >= 0) !reflection.delivery(record, (reflection.field(record, "delivery") as IntArray)[receiver]).terminal
                     else (reflection.field(record, "terminalCount") as Int) < (reflection.field(record, "receivers") as List<*>).size
                 }, sink::activityFinished)
             }

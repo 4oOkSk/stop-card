@@ -6,7 +6,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import io.github.user4ooksk.stopcard.model.InstalledApp
-import io.github.user4ooksk.stopcard.module.SystemFacts
+import io.github.user4ooksk.stopcard.PackageIdentities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,11 +16,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Cached list of installed apps for the current user, reloaded when packages change. */
-class InstalledApps(private val context: Context) {
+class InstalledApps(private val context: Context, private val identities: PackageIdentities) {
     private val pm = context.packageManager
     private val mutex = Mutex()
     private val dirty = mutableSetOf<String>()
-    private val identities = SystemFacts(context)
     private val _apps = MutableStateFlow<Map<String, InstalledApp>?>(null)
 
     /** Null until the first load finishes. */
@@ -44,8 +43,9 @@ class InstalledApps(private val context: Context) {
                     }
                 }
             }
-            _apps.value = updated
-            updated
+            // StateFlow retains the previous instance for equal inventories.
+            if (updated !== previous) _apps.value = updated
+            checkNotNull(_apps.value)
         } catch (e: Exception) {
             synchronized(dirty) { dirty.addAll(changed) }
             throw e

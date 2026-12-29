@@ -237,7 +237,7 @@ fun AppsScreen(contentPadding: PaddingValues) {
                 else -> items(state.items, key = { it.app.packageName }) { item ->
                     AppRow(
                         item = item,
-                        onToggle = { viewModel.setAllowed(item.app.packageName, it) },
+                        onToggle = { viewModel.setAllowed(item.app, it) },
                         onClick = { selected = item.app.packageName },
                         modifier = Modifier.animateItem(),
                     )

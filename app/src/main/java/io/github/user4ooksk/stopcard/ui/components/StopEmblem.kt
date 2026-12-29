@@ -8,7 +8,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -32,28 +32,28 @@ fun StopEmblem(
     active: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "emblem")
-    val pulse by transition.animateFloat(
+    val path = remember { Path() }
+    val pulse = if (active) rememberInfiniteTransition(label = "emblem").animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(durationMillis = 2_800, easing = LinearEasing), RepeatMode.Restart),
         label = "pulse",
-    )
+    ) else null
     Canvas(modifier) {
         val radius = size.minDimension / 2f
         val body = radius * 0.64f
-        if (active) {
-            for (offset in listOf(0f, 0.5f)) {
-                val t = (pulse + offset) % 1f
+        if (pulse != null) {
+            for (ring in 0..1) {
+                val t = (pulse.value + ring * 0.5f) % 1f
                 drawPath(
-                    path = octagon(center, body + (radius - body) * t, body * 0.16f),
+                    path = path.octagon(center, body + (radius - body) * t, body * 0.16f),
                     color = color.copy(alpha = 0.35f * (1f - t)),
                     style = Stroke(width = radius * 0.035f),
                 )
             }
-            drawPath(octagon(center, body, body * 0.16f), color)
+            drawPath(path.octagon(center, body, body * 0.16f), color)
         } else {
-            drawPath(octagon(center, body - radius * 0.03f, body * 0.16f), color, style = Stroke(width = radius * 0.06f))
+            drawPath(path.octagon(center, body - radius * 0.03f, body * 0.16f), color, style = Stroke(width = radius * 0.06f))
         }
         val barWidth = body * 1.12f
         val barHeight = body * 0.26f
@@ -67,21 +67,25 @@ fun StopEmblem(
 }
 
 /** A regular octagon with a flat top edge and rounded corners. */
-private fun octagon(center: Offset, radius: Float, corner: Float): Path {
-    val points = (0 until 8).map { i ->
-        val angle = (PI / 8 + i * PI / 4).toFloat()
-        Offset(center.x + radius * cos(angle), center.y + radius * sin(angle))
-    }
+private val vertices = Array(8) { i ->
+    val angle = (PI / 8 + i * PI / 4).toFloat()
+    Offset(cos(angle), sin(angle))
+}
+
+private fun Path.octagon(center: Offset, radius: Float, corner: Float): Path {
+    fun point(index: Int) = center + vertices[index] * radius
     fun toward(from: Offset, to: Offset, distance: Float): Offset {
         val dx = to.x - from.x
         val dy = to.y - from.y
         val length = hypot(dx, dy)
         return Offset(from.x + dx / length * distance, from.y + dy / length * distance)
     }
-    return Path().apply {
-        points.forEachIndexed { i, point ->
-            val start = toward(point, points[(i + 7) % 8], corner)
-            val end = toward(point, points[(i + 1) % 8], corner)
+    return apply {
+        reset()
+        for (i in vertices.indices) {
+            val point = point(i)
+            val start = toward(point, point((i + 7) % 8), corner)
+            val end = toward(point, point((i + 1) % 8), corner)
             if (i == 0) moveTo(start.x, start.y) else lineTo(start.x, start.y)
             quadraticTo(point.x, point.y, end.x, end.y)
         }

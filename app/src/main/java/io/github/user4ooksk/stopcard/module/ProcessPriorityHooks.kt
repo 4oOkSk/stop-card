@@ -21,7 +21,11 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         Process::class.java.getDeclaredMethod("isIsolated", Int::class.javaPrimitiveType).apply { isAccessible = true }
     }.getOrNull()
     private var nativePriorityWriter: Method? = null
-    private val stopCommit = StopCommit(sink::stopGuard)
+    private val stopCommit = StopCommit({
+        val failure = IllegalStateException("Missing verified AMS commit")
+        reflection.unavailable("force_stop_commit", failure)
+        sink.fault("force_stop_commit", failure)
+    }, sink::stopGuard)
 
     fun install() {
         processHooks()
@@ -80,7 +84,7 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
             val uid = reflection.field(p.thisObject, "uid") as Int
             val pid = p.args[0] as Int
             if (pid <= 0 || !regularProcess(uid, info)) return@hook
-            sink.processStarted(info.packageName, uid, pid)
+            sink.processStarted(info.packageName, uid)
             if (info.packageName == "com.android.systemui" && reflection.field(p.thisObject, "processName") == "com.android.systemui") {
                 systemUiProcesses[pid] = uid
             }
@@ -99,6 +103,7 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         reflection.hook("extra_keep_alive", "com.android.server.am.ProcessList", "writeLmkd", {
             it.returnType == Boolean::class.javaPrimitiveType && reflection.names(it) == listOf("java.nio.ByteBuffer", "java.nio.ByteBuffer")
         }, before = { p ->
+            if (!sink.hasPriorities()) return@hook
             val buf = p.args[0] as? java.nio.ByteBuffer ?: return@hook
             LmkdPriority.rewrite(buf, sink::priority)?.let { p.args[0] = it }
         })
@@ -127,6 +132,7 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         val samples = synchronized(service) {
             synchronized(reflection.field(service, "mProcLock")!!) {
                 processRecords(service).mapNotNull { record ->
+                    if (record == null) return@mapNotNull null
                     val pid = reflection.call(record, "getPid") as Int
                     if (pid <= 0 || pid !in changedPids) return@mapNotNull null
                     PrioritySample(pid, reflection.field(record, "uid") as Int,
@@ -151,10 +157,10 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
     }
 
     private fun processState(record: Any): Any = if (modernProcess?.isInstance(record) == true) record else reflection.field(record, "mState")!!
-    private fun processRecords(service: Any): List<Any> {
+    private fun processRecords(service: Any): List<*> {
         val list = reflection.field(reflection.field(service, "mProcessList")!!, "mLruProcesses") as List<*>
         require(list.size <= 4096)
-        return list.filterNotNull()
+        return list
     }
 
     /** Worker-only process identity snapshot. RSS reads happen after releasing native locks. */
@@ -163,6 +169,7 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         return synchronized(service) {
             synchronized(reflection.field(service, "mProcLock")!!) {
                 processRecords(service).mapNotNull { record ->
+                    if (record == null) return@mapNotNull null
                     val info = reflection.field(record, "info") as ApplicationInfo
                     val app = apps[info.packageName]?.takeIf { it.uid == info.uid } ?: return@mapNotNull null
                     val pid = reflection.call(record, "getPid") as Int
@@ -178,12 +185,41 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         }
     }
 
+    // Probe the platform layout once per record type without exceptions on absent variants.
+    private val packageLists = object : ClassValue<(Any) -> Any?>() {
+        override fun computeValue(type: Class<*>): (Any) -> Any? {
+            var current: Class<*>? = type
+            var field: java.lang.reflect.Field? = null
+            while (current != null) {
+                val getter = current.declaredMethods.firstOrNull {
+                    it.name == "getPackageList" && it.parameterCount == 0 && it.returnType.isArray
+                }
+                if (getter != null) {
+                    getter.isAccessible = true
+                    return { getter.invoke(it) }
+                }
+                if (field == null) field = current.declaredFields.firstOrNull { it.name == "mPkgList" || it.name == "pkgList" }
+                current = current.superclass
+            }
+            val packages = field ?: error("No supported process package list")
+            packages.isAccessible = true
+            return { record ->
+                when (val value = packages.get(record)) {
+                    null -> null
+                    is Map<*, *> -> value
+                    else -> reflection.call(value, "getPackageList")
+                }
+            }
+        }
+    }
+
     fun runningProcessAdjs(): Map<String, Int> {
         val service = ams ?: error("No process service")
         return synchronized(service) {
             synchronized(reflection.field(service, "mProcLock")!!) {
                 buildMap {
                     for (record in processRecords(service)) {
+                        if (record == null) continue
                         val info = reflection.field(record, "info") as ApplicationInfo
                         val uid = reflection.field(record, "uid") as Int
                         if ((reflection.call(record, "getPid") as Int) <= 0 || !regularProcess(uid, info)) continue
@@ -197,14 +233,18 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
                             if (previous == null || adj < previous) this[pkg] = adj
                         }
                         recordPkg(info.packageName)
-                        val list = runCatching { reflection.call(record, "getPackageList") as? Array<*> }.getOrNull()
-                            ?: sequenceOf("mPkgList", "pkgList").firstNotNullOfOrNull { name ->
-                                runCatching {
-                                    val value = reflection.field(record, name) ?: return@runCatching null
-                                    if (value is Map<*, *>) value.keys.toTypedArray() else reflection.call(value, "getPackageList") as? Array<*>
-                                }.getOrNull()
+                        when (val packages = packageLists.get(record.javaClass)(record)) {
+                            is Array<*> -> {
+                                require(packages.size <= 4096)
+                                for (pkg in packages) if (pkg is String) recordPkg(pkg)
                             }
-                        if (list != null) list.filterIsInstance<String>().forEach(::recordPkg)
+                            is Map<*, *> -> {
+                                require(packages.size <= 4096)
+                                for (pkg in packages.keys) if (pkg is String) recordPkg(pkg)
+                            }
+                            null -> Unit
+                            else -> error("Unexpected process package list")
+                        }
                     }
                 }
             }

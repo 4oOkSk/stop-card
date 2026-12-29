@@ -96,4 +96,10 @@ class KeepAlivePolicyTest {
         ledger.retain(mapOf(app(1).packageName to app(1).copy(installedAt = 99), app(2).packageName to app(2), app(3).packageName to app(3)))
         assertEquals(app(3), ledger.views().single().key.source)
     }
+
+    @Test fun everyPriorityCapabilityIncludingPidIdentityIsRequired() {
+        val required = setOf("extra_keep_alive", "cached_retention", "ui_process_identity")
+        assertTrue(KeepAlivePolicy.hooksReady(required::contains))
+        for (missing in required) assertFalse(KeepAlivePolicy.hooksReady { it != missing })
+    }
 }

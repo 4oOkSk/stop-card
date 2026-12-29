@@ -52,7 +52,7 @@ val releaseSigning = try {
 }
 
 val allowUnsignedRelease = providers.gradleProperty("stopcard.allowUnsignedRelease").orNull == "true"
-val appVersionName = "0.4.6"
+val appVersionName = "0.5.0"
 
 base {
     archivesName = "stop-card-$appVersionName"
@@ -68,7 +68,7 @@ android {
         // Built against the Android 17 platform (API 37.0) from the SDK canary channel.
         // The first device target is Android 17; targetSdk stays 36 until behavior changes are checked.
         targetSdk = 36
-        versionCode = 18
+        versionCode = 19
         versionName = appVersionName
     }
 
@@ -148,6 +148,7 @@ androidComponents.onVariants { variant ->
     tasks.register<VerifyStopCardApk>(verifyTaskName) {
         group = "verification"
         description = "Verifies the ${variant.name} APK contents and any embedded signing identity."
+        recoveryDirectory.set(layout.projectDirectory.dir("src/main/assets/recovery"))
         apkDirectory.set(variant.artifacts.get(SingleArtifact.APK))
         builtArtifactsLoader.set(variant.artifacts.getBuiltArtifactsLoader())
         val expectedSigner = if (variant.buildType == "release") releaseSigning?.signerSha256.orEmpty() else ""
@@ -165,6 +166,10 @@ abstract class VerifyStopCardApk @Inject constructor(private val execOperations:
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val apkDirectory: DirectoryProperty
+
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val recoveryDirectory: DirectoryProperty
 
     @get:Internal
     abstract val builtArtifactsLoader: Property<BuiltArtifactsLoader>
@@ -204,7 +209,13 @@ abstract class VerifyStopCardApk @Inject constructor(private val execOperations:
             )
             for (name in requiredAssets) {
                 val entry = zip.getEntry(name)
-                check(entry != null && !entry.isDirectory) { "${apk.name} is missing $name" }
+                check(entry != null && !entry.isDirectory && entry.size > 0) { "${apk.name} is missing $name" }
+                if (name.startsWith("assets/recovery/")) {
+                    val expected = recoveryDirectory.file(name.substringAfterLast('/')).get().asFile.readBytes()
+                    check(zip.getInputStream(entry).use { it.readBytes() }.contentEquals(expected)) {
+                        "${apk.name} contains a different $name"
+                    }
+                }
             }
             val entryClass = zip.getInputStream(zip.getEntry(entryAssetPath)).bufferedReader().useLines { lines ->
                 lines.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith('#') }.singleOrNull()
@@ -314,7 +325,7 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.graphics)
     implementation(libs.compose.material3)
-    implementation(libs.compose.material.icons.extended)
+    implementation(libs.compose.material.icons.core)
 
     implementation(libs.kotlinx.coroutines.android)
     compileOnly(libs.xposed.api)

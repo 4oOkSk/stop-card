@@ -19,6 +19,7 @@ class ModuleStore internal constructor(
     private val eventIo: Executor,
     private val wall: () -> Long,
     private val writeStatus: ((File, String) -> Unit)? = null,
+    private val rewriteEvents: ((File, String) -> Unit)? = null,
     private val appendEvent: ((File, String) -> Unit)? = null,
 ) {
     constructor(fault: (String) -> Unit) : this(fault, File(ModuleProtocol.DIR),
@@ -31,28 +32,56 @@ class ModuleStore internal constructor(
     private val scheduled = ConcurrentHashMap.newKeySet<String>()
     private val activeTemps = ConcurrentHashMap.newKeySet<String>()
 
+    private var loadedConfig: android.system.StructStat? = null
+
+    /** Root publishes configuration exclusively by rename. Check the inode even if inotify lags. */
+    internal fun configUnchanged(): Boolean {
+        validateParent(directory)
+        val stat = Os.lstat(ModuleProtocol.CONFIG)
+        val previous = loadedConfig ?: return false
+        return safeControl(stat) && stat.st_dev == previous.st_dev && stat.st_ino == previous.st_ino &&
+            stat.st_size == previous.st_size && stat.st_mtim == previous.st_mtim && stat.st_ctim == previous.st_ctim
+    }
+
+    private fun safeControl(stat: android.system.StructStat) = OsConstants.S_ISREG(stat.st_mode) &&
+        stat.st_uid == 0 && stat.st_gid == 1000 && stat.st_mode and 23 == 0
+
     fun control(path: String, maxBytes: Int = ModuleProtocol.MAX_CONFIG_BYTES): String? {
-        val file = File(path)
-        if (!file.exists()) return null
-        validateParent(file.parentFile ?: error("No parent"))
-        val stat = Os.lstat(path)
-        require(OsConstants.S_ISREG(stat.st_mode) && stat.st_uid == 0 && stat.st_gid == 1000 && stat.st_mode and 23 == 0) { "Unsafe control file metadata" }
-        require(stat.st_size in 1..maxBytes.toLong()) { "Control file size" }
-        // Bound the actual read as a root writer may replace the path after lstat.
-        return file.inputStream().use { input ->
-            val bytes = input.readNBytes(maxBytes + 1)
-            require(bytes.size in 1..maxBytes) { "Control file size" }
-            bytes.toString(Charsets.UTF_8)
+        if (path == ModuleProtocol.CONFIG) loadedConfig = null
+        val fd = try {
+            validateParent(File(path).parentFile ?: error("No parent"))
+            Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK, 0)
+        } catch (e: android.system.ErrnoException) {
+            if (e.errno == OsConstants.ENOENT) return null
+            throw e
+        }
+        try {
+            val stat = Os.fstat(fd)
+            require(safeControl(stat)) { "Unsafe control file metadata" }
+            require(stat.st_size in 1..maxBytes.toLong()) { "Control file size" }
+            val bytes = java.io.FileInputStream(fd).use { it.readNBytes(maxBytes + 1) }
+            require(bytes.size.toLong() == stat.st_size) { "Control file size changed" }
+            if (path == ModuleProtocol.CONFIG) loadedConfig = stat
+            return bytes.toString(Charsets.UTF_8)
+        } finally {
+            Os.close(fd)
         }
     }
 
-    fun paused(): Boolean = File(ModuleProtocol.PAUSE).exists() || File(ModuleProtocol.EMERGENCY_DISABLED).exists()
+    internal data class Pause(val paused: Boolean, val emergency: String?)
 
-    fun emergencyReason(): String? {
-        val file = File(ModuleProtocol.EMERGENCY_DISABLED)
-        if (!file.exists()) return null
-        return runCatching { control(file.path, 1024)?.lineSequence()?.firstOrNull()?.trim()?.take(64) }
+    internal fun pauseState(): Pause {
+        fun present(path: String): Boolean = try {
+            Os.lstat(path)
+            true
+        } catch (e: android.system.ErrnoException) {
+            if (e.errno != OsConstants.ENOENT) throw e
+            false
+        }
+        if (!present(ModuleProtocol.EMERGENCY_DISABLED)) return Pause(present(ModuleProtocol.PAUSE), null)
+        val reason = runCatching { control(ModuleProtocol.EMERGENCY_DISABLED, 1024)?.lineSequence()?.firstOrNull()?.trim()?.take(64) }
             .getOrNull().orEmpty().ifBlank { "locked" }
+        return Pause(true, reason)
     }
 
     fun commands(): List<Pair<File, String>> {
@@ -145,19 +174,27 @@ class ModuleStore internal constructor(
     private fun prune(file: File) {
         if (!file.exists()) return
         val cutoff = wall() - TimeUnit.DAYS.toMillis(7)
-        val retained = ArrayDeque<String>()
+        data class Line(val text: String, val size: Int)
+        val retained = ArrayDeque<Line>()
         var bytes = 0
+        var changed = false
         file.useLines { lines -> lines.forEach { line ->
-            val time = runCatching { org.json.JSONObject(line).getLong("time") }.getOrDefault(0)
-            if (time >= cutoff) {
-                retained.addLast(line)
-                bytes += line.toByteArray(Charsets.UTF_8).size + 1
+            val time = runCatching { ModuleProtocol.Event.fromJson(org.json.JSONObject(line)).time }.getOrNull()
+            if (time == null || time < cutoff) {
+                changed = true
+            } else {
+                val size = line.toByteArray(Charsets.UTF_8).size + 1
+                retained.addLast(Line(line, size))
+                bytes += size
                 while (retained.size > 800 || bytes > 512 * 1024) {
-                    bytes -= retained.removeFirst().toByteArray(Charsets.UTF_8).size + 1
+                    bytes -= retained.removeFirst().size
+                    changed = true
                 }
             }
         } }
-        atomic(file, retained.joinToString("\n", postfix = if (retained.isEmpty()) "" else "\n"))
+        if (!changed) return
+        val text = buildString { for (line in retained) appendLine(line.text) }
+        if (rewriteEvents != null) rewriteEvents.invoke(file, text) else atomic(file, text)
     }
 
     fun clearEvents(done: (Boolean) -> Unit) = submit(eventIo, rejected = { done(false) }) {
@@ -173,8 +210,10 @@ class ModuleStore internal constructor(
 
     private fun validateParent(dir: File) {
         val stat = Os.lstat(dir.path)
-        require(OsConstants.S_ISDIR(stat.st_mode) && stat.st_uid == 0 && stat.st_gid == 1000 && stat.st_mode and 7 == 0) { "Unsafe control directory" }
-        if (dir.path != ModuleProtocol.DIR) validateParent(File(ModuleProtocol.DIR))
+        require(OsConstants.S_ISDIR(stat.st_mode) && safeDirectory(dir.path, stat.st_uid, stat.st_gid, stat.st_mode)) {
+            "Unsafe control directory"
+        }
+        if (dir.path == ModuleProtocol.COMMAND_DIR) validateParent(directory)
     }
 
     private fun atomic(file: File, text: String, sync: Boolean = true) {
@@ -213,6 +252,13 @@ class ModuleStore internal constructor(
     }
 
     companion object {
+        internal fun safeDirectory(path: String, uid: Int, gid: Int, mode: Int): Boolean =
+            uid == 0 && gid == 1000 && mode and 7 == 0 && when (path) {
+                ModuleProtocol.DIR -> mode and 4095 == 1016 // 01770, sticky
+                ModuleProtocol.COMMAND_DIR -> mode and 4095 == 504 // 0770
+                else -> false
+            }
+
         private fun storageExecutor(name: String): Executor =
             ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(256),
                 { action -> Thread(action, "stop-card-$name").apply { isDaemon = true } },

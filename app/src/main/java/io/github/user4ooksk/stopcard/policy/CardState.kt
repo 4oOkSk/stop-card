@@ -29,15 +29,15 @@ internal class CardState(val app: AppKey) {
         uncertainTasks -= task
     }
 
-    fun remove(task: TaskKey, userClosed: Boolean, ready: Boolean): Boolean {
+    fun remove(task: TaskKey, userClosed: Boolean, baselined: Boolean): Boolean {
         val wasActivated = activated.remove(task)
         cards = cards - task
         candidates = candidates - task
         activeCandidates = activeCandidates - task
         uncertainTasks -= task
         if (!userClosed) return false
-        if (!ready) initialClose = true
-        return ready && wasActivated && cards.isEmpty()
+        if (!baselined) initialClose = true
+        return baselined && wasActivated && cards.isEmpty()
     }
 
     fun close() {

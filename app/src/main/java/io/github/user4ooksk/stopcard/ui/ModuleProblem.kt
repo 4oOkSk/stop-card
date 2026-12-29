@@ -23,7 +23,7 @@ fun moduleProblem(code: String?): String = when (code?.substringBefore(':')) {
     "control", "control_observer" -> "系统控制通道异常。请在设置中查看诊断。"
     "storage" -> "模块读写存储失败。请检查存储空间并查看诊断。"
     "priority" -> "有卡应用优先级更新失败。请在设置中查看诊断。"
-    "package_observer", "settings_observer", "network_observer", "role_observer" ->
+    "unlock_observer", "package_observer", "settings_observer", "network_observer", "role_observer" ->
         "系统状态监听异常。请在设置中查看诊断。"
     else -> "模块尚未就绪。请稍后重试，持续异常时查看诊断。"
 }

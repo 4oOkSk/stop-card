@@ -155,15 +155,18 @@ internal class TaskWindowHooks(
         return synchronized(lock) {
             val list = reflection.field(recents, "mTasks") as? List<*> ?: error("Recent tasks unavailable")
             require(list.size <= 512) { "Task snapshot exceeds limit" }
-            val tasks = list.filterNotNull().mapNotNull { taskFact(it, recents) }
+            val tasks = list.mapNotNull { task -> task?.let { taskFact(it, recents) } }
             val root = reflection.field(service, "mRootWindowContainer") ?: error("Window root unavailable")
             val visible = HashSet<String>()
             val windows = HashMap<String, String>()
             var count = 0
             reflection.call(root, "forAllActivities", Consumer<Any> { record ->
                 require(++count <= 4096) { "Activity snapshot exceeds limit" }
-                val a = activityFact(record)
-                if (a.uid / 100000 == 0 && a.visible) { visible += a.packageName; windows[a.token] = a.packageName }
+                if (!visible(record)) return@Consumer
+                val info = reflection.field(record, "info") as ActivityInfo
+                if (info.applicationInfo.uid / 100000 != 0) return@Consumer
+                visible += info.packageName
+                windows[reflection.token(reflection.field(record, "token") ?: record)] = info.packageName
             }, true)
             knownTasks = tasks.filter { it.key.userId == 0 }.associateBy { it.key.taskId }
             WorldSnapshot(tasks, visible, true, boot, windows = windows, snapshotSeq = ++snapshotSeq)
@@ -195,9 +198,9 @@ internal class TaskWindowHooks(
         var count = 0
         reflection.call(task, "forAllActivities", Consumer<Any> { r ->
             require(++count <= 1024) { "Task Activity limit" }
-            val a = activityFact(r)
-            participants += a.packageName
-            if (a.visible) visible += a.packageName
+            val pkg = (reflection.field(r, "info") as ActivityInfo).packageName
+            participants += pkg
+            if (visible(r)) visible += pkg
         }, true)
         val owner = taskOwner(task, id) ?: when {
             participants.isEmpty() -> return null
@@ -209,11 +212,14 @@ internal class TaskWindowHooks(
         return TaskFact(TaskKey(user, id, boot), owner, participants, visible, eligible)
     }
 
+    private fun visible(record: Any) = reflection.call(record, "isVisible") == true ||
+        reflection.call(record, "isVisibleRequested") == true
+
     private fun activityFact(record: Any, sampleEligibility: Boolean = false): ActivityFact {
         val info = reflection.field(record, "info") as ActivityInfo
         val task = reflection.call(record, "getTask")
         val key = task?.let { TaskKey(reflection.field(it, "mUserId") as Int, reflection.field(it, "mTaskId") as Int, boot) }
-        val visible = reflection.call(record, "isVisible") == true || reflection.call(record, "isVisibleRequested") == true
+        val visible = visible(record)
         val recents = recent
         val eligible = if (task == null || recents == null || !sampleEligibility || taskOwner(task) != info.packageName) null else {
             val intent = reflection.call(task, "getBaseIntent") as? Intent

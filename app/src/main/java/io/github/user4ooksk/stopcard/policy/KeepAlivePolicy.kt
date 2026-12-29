@@ -7,10 +7,13 @@ data class PriorityGrant(val process: PriorityProcess, val adj: Int)
 
 /** A bounded LMKD preference, independent of Android's process-state and freezer decisions. */
 object KeepAlivePolicy {
+    internal inline fun hooksReady(installed: (String) -> Boolean) =
+        installed("extra_keep_alive") && installed("cached_retention") && installed("ui_process_identity")
+
     /** Order eligible process records before the bounded RSS sample and memory allocation. */
     fun candidates(views: List<PermissionView>, processes: List<PriorityProcess>): List<PriorityProcess> {
         val byApp = processes.filter { it.pid > 0 }.groupBy { it.app }
-        return views.asSequence().filter { it.cards > 0 && it.state in setOf("card", "visible") }
+        return views.asSequence().filter { it.cards > 0 && (it.state == "card" || it.state == "visible") }
             .sortedWith(compareByDescending<PermissionView> { it.lastActiveAt }.thenBy { it.app.packageName })
             .mapNotNull { byApp[it.app]?.singleOrNull()?.takeIf { process -> process.nativeAdj in 900..999 } }
             .take(64).toList()

@@ -13,7 +13,10 @@ import io.github.user4ooksk.stopcard.ui.activity.wakeEntry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import java.util.Calendar
+import java.time.Instant
+import java.time.ZoneId
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
 import java.util.Date
 
 /** "0:42" style countdown. */
@@ -29,16 +32,12 @@ fun countdownLabel(millis: Long): String {
 @Composable
 fun reasonLabel(reason: StopReason): String = when (reason) {
     StopReason.CARD_REMOVED -> "最后一张卡移除"
-    StopReason.LAST_VISIBLE -> "退出使用后停止"
     StopReason.MANUAL -> "手动停止"
-    StopReason.FLOW_FINISHED -> "操作完成后停止"
     StopReason.UNLICENSED_RUNNING -> "无许可后台运行"
     StopReason.CLOSED_APP_RESTARTED -> "已停止应用后台重启"
     StopReason.OBSERVE -> "观察：本来会停止"
     StopReason.ERROR -> "状态或执行错误"
-    StopReason.REVIEW -> "等待复核"
     StopReason.BLOCKED -> "已拦截后台唤醒"
-    StopReason.CANCELED -> "复核取消"
 }
 
 @Composable
@@ -81,7 +80,13 @@ fun relativeTime(time: Long, now: Long): String {
 }
 
 @Composable
-fun timeOfDay(time: Long): String = DateFormat.getTimeFormat(LocalContext.current).format(Date(time))
+fun timeOfDay(time: Long): String {
+    val context = LocalContext.current
+    val formatter = remember(context, LocalConfiguration.current.locales, DateFormat.is24HourFormat(context), ZoneId.systemDefault()) {
+        DateFormat.getTimeFormat(context)
+    }
+    return formatter.format(Date(time))
+}
 
 @Composable
 fun dayLabel(dayStart: Long, now: Long): String {
@@ -103,14 +108,7 @@ private fun dayAndTime(time: Long, now: Long): String {
 }
 
 /** Local midnight of the day [time] falls in. */
-fun startOfDay(time: Long): Long = Calendar.getInstance().run {
-    timeInMillis = time
-    set(Calendar.HOUR_OF_DAY, 0)
-    set(Calendar.MINUTE, 0)
-    set(Calendar.SECOND, 0)
-    set(Calendar.MILLISECOND, 0)
-    timeInMillis
-}
+fun startOfDay(time: Long): Long = daysBefore(time, 0)
 
 /** Local midnight that starts the day after [time]. */
 fun nextDayStart(time: Long): Long = daysBefore(time, -1)
@@ -125,8 +123,8 @@ fun dayStarts(): Flow<Long> = flow {
 }
 
 /** Local midnight [days] days before the day of [time]. */
-fun daysBefore(time: Long, days: Int): Long = Calendar.getInstance().run {
-    timeInMillis = startOfDay(time)
-    add(Calendar.DAY_OF_YEAR, -days)
-    timeInMillis
+fun daysBefore(time: Long, days: Int): Long {
+    val zone = ZoneId.systemDefault()
+    return Instant.ofEpochMilli(time).atZone(zone).toLocalDate().minusDays(days.toLong())
+        .atStartOfDay(zone).toInstant().toEpochMilli()
 }

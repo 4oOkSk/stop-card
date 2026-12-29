@@ -13,7 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /** Loads app icons off the main thread and shares concurrent requests for the same bitmap. */
 class AppIcons(context: Context, private val scope: CoroutineScope) {
@@ -26,8 +25,10 @@ class AppIcons(context: Context, private val scope: CoroutineScope) {
     private val cache = object : LruCache<Key, Bitmap>(CACHE_BYTES) {
         override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
     }
-    private val _version = MutableStateFlow(0L)
-    val version: StateFlow<Long> = _version.asStateFlow()
+    private val versions = mutableMapOf<String, MutableStateFlow<Long>>()
+    fun version(packageName: String): StateFlow<Long> = synchronized(lock) {
+        versions.getOrPut(packageName) { MutableStateFlow(0L) }
+    }
 
     fun cached(packageName: String, sizePx: Int): Bitmap? = synchronized(lock) {
         cache.get(Key(packageName, sizePx))
@@ -65,9 +66,10 @@ class AppIcons(context: Context, private val scope: CoroutineScope) {
 
     fun invalidate(packageName: String) {
         synchronized(lock) {
-            pending.keys.removeAll { it.packageName == packageName }
+            val removed = pending.keys.filter { it.packageName == packageName }
+            removed.forEach { pending.remove(it)?.bitmap?.cancel() }
             cache.snapshot().keys.filter { it.packageName == packageName }.forEach { cache.remove(it) }
-            _version.value += 1
+            versions[packageName]?.let { it.value++ }
         }
     }
 
@@ -76,7 +78,12 @@ class AppIcons(context: Context, private val scope: CoroutineScope) {
         synchronized(lock) {
             when {
                 level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                    val removed = pending.toMap()
                     pending.clear()
+                    removed.forEach { (key, load) ->
+                        load.bitmap.cancel()
+                        versions[key.packageName]?.let { it.value++ }
+                    }
                     cache.evictAll()
                 }
                 level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(CACHE_BYTES / 2)

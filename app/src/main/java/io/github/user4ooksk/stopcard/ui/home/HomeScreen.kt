@@ -1,5 +1,6 @@
 package io.github.user4ooksk.stopcard.ui.home
 
+import io.github.user4ooksk.stopcard.ui.Symbols
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
@@ -27,8 +28,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.Card
 import androidx.compose.material3.AlertDialog
@@ -154,7 +153,7 @@ fun HomeScreen(
                                 RunningRow(
                                     running = running,
                                     canStop = protection.isEnforcing && !stopping && !controlBusy,
-                                    onStop = { viewModel.stopNow(running.packageName) },
+                                    onStop = { viewModel.stopNow(running) },
                                 )
                             }
                         }
@@ -175,7 +174,7 @@ fun HomeScreen(
         item(key = "recent") {
             GroupCard(Modifier.animateContentSize()) {
                 if (state.recent.isEmpty()) {
-                    EmptyRow(stringResource(R.string.home_recent_empty), Icons.Rounded.Bedtime)
+                    EmptyRow(stringResource(R.string.home_recent_empty), Symbols.RoundedBedtime)
                 } else {
                     val now by produceState(System.currentTimeMillis()) {
                         while (true) {
@@ -263,7 +262,7 @@ private fun RunningRow(running: HomeViewModel.Running, canStop: Boolean, onStop:
         },
         trailingContent = {
             IconButton(onClick = onStop, enabled = canStop && running.canStop) {
-                Icon(Icons.Rounded.Block, contentDescription = stringResource(R.string.action_stop_now))
+                Icon(Symbols.RoundedBlock, contentDescription = stringResource(R.string.action_stop_now))
             }
         },
     )

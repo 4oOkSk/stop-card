@@ -26,6 +26,7 @@ enum class RecoveryAction(val title: String, val explanation: String) {
 
 @Composable
 internal fun RecoveryScreen(viewModel: SettingsViewModel, main: MainViewModel, contentPadding: PaddingValues, onBack: () -> Unit) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val module by viewModel.module.collectAsStateWithLifecycle()
     val sync by viewModel.synchronization.collectAsStateWithLifecycle()
     val currentAction by viewModel.recoveryAction.collectAsStateWithLifecycle()
@@ -36,7 +37,7 @@ internal fun RecoveryScreen(viewModel: SettingsViewModel, main: MainViewModel, c
     SettingsLayout(SettingsPage.RECOVERY, contentPadding, onBack) {
         item {
             GroupCard {
-                ModuleSummary(module, sync)
+                ModuleSummary(module, sync, settings)
                 val snapshot = (module as? ModuleClient.State.Connected)?.module
                 if (snapshot != null) RowMessage("恢复辅助", recoveryLabel(snapshot.recovery))
                 RowMessage("配置同步", synchronizationMessage(sync) ?: when {

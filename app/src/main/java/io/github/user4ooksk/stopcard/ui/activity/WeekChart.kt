@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -31,7 +32,6 @@ import androidx.compose.ui.unit.dp
 import io.github.user4ooksk.stopcard.R
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 
 /**
  * Stops per day for the last seven days: one series, so no legend. Columns are capped at 24dp
@@ -50,8 +50,22 @@ fun WeekChart(days: List<ActivityViewModel.ChartDay>, dark: Boolean, modifier: M
     val labelStyle = MaterialTheme.typography.labelSmall
     val valueStyle = MaterialTheme.typography.labelMedium
     val measurer = rememberTextMeasurer()
-    val dayFormat = remember { SimpleDateFormat("EEE", Locale.getDefault()) }
+    val locale = LocalConfiguration.current.locales[0]
+    val dayFormat = remember(locale) { SimpleDateFormat("EEE", locale) }
     var selected by remember(days) { mutableIntStateOf(days.lastIndex) }
+    val path = remember { Path() }
+    val values = remember(days, measurer, valueStyle, textStrong) {
+        days.map { measurer.measure(it.stops.toString(), valueStyle.merge(TextStyle(color = textStrong, fontWeight = FontWeight.Medium))) }
+    }
+    val labels = remember(days, measurer, dayFormat, labelStyle, textStrong, textMuted, selected) {
+        days.mapIndexed { index, day ->
+            val isToday = index == days.lastIndex
+            measurer.measure(dayFormat.format(Date(day.start)), labelStyle.merge(TextStyle(
+                color = if (isToday || index == selected) textStrong else textMuted,
+                fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Normal,
+            )))
+        }
+    }
     val growth = remember { Animatable(0f) }
     LaunchedEffect(Unit) { growth.animateTo(1f) }
 
@@ -99,7 +113,8 @@ fun WeekChart(days: List<ActivityViewModel.ChartDay>, dark: Boolean, modifier: M
                 } else {
                     val height = (plotHeight * day.stops / max * growth.value).coerceAtLeast(radius)
                     val top = baseline - height
-                    val path = Path().apply {
+                    path.apply {
+                        reset()
                         addRoundRect(
                             RoundRect(
                                 left = left, top = top, right = left + barWidth, bottom = baseline,
@@ -110,10 +125,7 @@ fun WeekChart(days: List<ActivityViewModel.ChartDay>, dark: Boolean, modifier: M
                     }
                     drawPath(path, barColor)
                     if (index == selected || index == busiest) {
-                        val text = measurer.measure(
-                            day.stops.toString(),
-                            valueStyle.merge(TextStyle(color = textStrong, fontWeight = FontWeight.Medium)),
-                        )
+                        val text = values[index]
                         drawText(
                             text,
                             topLeft = Offset(
@@ -123,16 +135,7 @@ fun WeekChart(days: List<ActivityViewModel.ChartDay>, dark: Boolean, modifier: M
                         )
                     }
                 }
-                val isToday = index == days.lastIndex
-                val label = measurer.measure(
-                    dayFormat.format(Date(day.start)),
-                    labelStyle.merge(
-                        TextStyle(
-                            color = if (isToday || index == selected) textStrong else textMuted,
-                            fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                    ),
-                )
+                val label = labels[index]
                 drawText(
                     label,
                     topLeft = Offset(centerX - label.size.width / 2f, baseline + (labelHeight - label.size.height) / 2f + 2.dp.toPx()),

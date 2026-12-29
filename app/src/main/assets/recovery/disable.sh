@@ -212,8 +212,6 @@ sc_read_boot_record() {
     SC_PID=0 SC_START=0 SC_LAST_FAIL=0 SC_AGENT_SEEN_AT=0
     if [ -r "$SC_ROOT/boot-attempt" ]; then
         read -r SC_PREVIOUS_BOOT SC_CLEAN SC_HEALTHY SC_FAILURES SC_PID SC_START SC_LAST_FAIL SC_AGENT_SEEN_AT < "$SC_ROOT/boot-attempt"
-    elif [ -r "$SC_ROOT/last-boot" ]; then
-        read -r SC_PREVIOUS_BOOT sc_wall SC_CLEAN SC_FAILURES sc_started sc_pid sc_failed < "$SC_ROOT/last-boot"
     fi
     for sc_value in "$SC_CLEAN" "$SC_HEALTHY" "$SC_FAILURES" "$SC_PID" "$SC_START" "$SC_LAST_FAIL" "$SC_AGENT_SEEN_AT"; do
         if ! sc_number "$sc_value" || [ "${#sc_value}" -gt 14 ]; then

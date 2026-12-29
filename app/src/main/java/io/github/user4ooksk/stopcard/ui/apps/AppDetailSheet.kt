@@ -1,5 +1,6 @@
 package io.github.user4ooksk.stopcard.ui.apps
 
+import io.github.user4ooksk.stopcard.ui.Symbols
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
@@ -20,10 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -123,18 +121,18 @@ fun AppDetailSheet(
             Spacer(Modifier.height(12.dp))
 
             if (item.isProtected) {
-                Notice(Icons.Rounded.Shield, "自动保护")
+                Notice(Symbols.RoundedShield, "自动保护")
             } else {
                 Text("本地规则", style = MaterialTheme.typography.labelMedium)
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     SegmentedButton(
                         selected = item.managed,
-                        onClick = { viewModel.setAllowed(packageName, false) },
+                        onClick = { viewModel.setAllowed(item.app, false) },
                         shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                     ) { Text("按卡片管理", maxLines = 1) }
                     SegmentedButton(
                         selected = item.exempt,
-                        onClick = { viewModel.setAllowed(packageName, true) },
+                        onClick = { viewModel.setAllowed(item.app, true) },
                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     ) { Text("允许后台", maxLines = 1) }
                 }
@@ -195,11 +193,11 @@ fun AppDetailSheet(
             ) {
                 if (!item.isProtected) {
                     FilledTonalButton(
-                        onClick = { viewModel.stopNow(packageName) },
+                        onClick = { viewModel.stopNow(item.app) },
                         enabled = protection.isEnforcing && item.canStopNow && !stopping,
                         contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
                     ) {
-                        Icon(Icons.Rounded.Block, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Symbols.RoundedBlock, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.action_stop_now), maxLines = 1)
                     }
@@ -221,17 +219,18 @@ fun AppDetailSheet(
                     },
                     contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Symbols.RoundedOpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.action_open), maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = {
+                        launchError = null
                         runCatching {
                             context.startActivity(
                                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
                             )
-                        }
+                        }.onFailure { launchError = "无法打开应用信息，请确认应用仍已安装。" }
                     },
                     contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
                 ) {
@@ -250,12 +249,12 @@ fun AppDetailSheet(
 }
 
 @Composable
-private fun Notice(icon: ImageVector, text: String, warning: Boolean = false) {
+private fun Notice(icon: ImageVector, text: String) {
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (warning) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = if (warning) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurface,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
         ),
     ) {
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
