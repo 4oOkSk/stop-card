@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Serializes the local configuration snapshot, disk writes, and activation. */
 class ConfigSync(
@@ -30,7 +31,7 @@ class ConfigSync(
 ) {
     private val writeMutex = Mutex()
     private var written: ModuleProtocol.Config? = null
-    @Volatile private var dirty = true
+    private val dirty = AtomicBoolean(true)
 
     fun start() {
         scope.launch {
@@ -41,7 +42,7 @@ class ConfigSync(
                     delay(2_000)
                     true
                 }
-                .collect { root -> dirty = true; if (root) runBackgroundSync() }
+                .collect { root -> dirty.set(true); if (root) runBackgroundSync() }
         }
         scope.launch {
             while (true) {
@@ -55,13 +56,10 @@ class ConfigSync(
         if (!module.isActive() || !module.rootAvailable.value) return
         try {
             writeMutex.withLock {
-                if (module.isActive() && module.rootAvailable.value && !module.synchronization.value.reloadRequired) {
-                    val sync = module.synchronization.value
+                val sync = module.synchronization.value
+                if (module.isActive() && module.rootAvailable.value && !sync.reloadRequired) {
                     val connected = (module.state.value as? ModuleClient.State.Connected)?.module
-                    if (!dirty && !sync.pending && sync.error == null && (written == null ||
-                            connected?.configLoaded == true && connected.configGeneration == written?.configGeneration)) return@withLock
-                    dirty = false
-                    applyLatest(force = false)
+                    syncIfNeeded(dirty, sync, written, connected) { applyLatest(force = false) }
                 }
             }
         } catch (e: CancellationException) {
@@ -155,6 +153,25 @@ class ConfigSync(
             )
             module.refresh()
         }
+    }
+}
+
+internal suspend fun syncIfNeeded(
+    dirty: AtomicBoolean,
+    sync: ModuleClient.Synchronization,
+    written: ModuleProtocol.Config?,
+    connected: ModuleProtocol.ModuleState?,
+    apply: suspend () -> Unit,
+) {
+    // Consume only the changes known before the write; new ones must survive it.
+    val wasDirty = dirty.getAndSet(false)
+    if (!wasDirty && !sync.pending && sync.error == null && written != null &&
+        connected?.configLoaded == true && connected.configGeneration == written.configGeneration) return
+    try {
+        apply()
+    } catch (e: CancellationException) {
+        if (wasDirty) dirty.set(true)
+        throw e
     }
 }
 

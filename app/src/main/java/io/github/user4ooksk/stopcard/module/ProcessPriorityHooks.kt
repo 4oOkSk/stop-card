@@ -185,34 +185,6 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         }
     }
 
-    // Probe the platform layout once per record type without exceptions on absent variants.
-    private val packageLists = object : ClassValue<(Any) -> Any?>() {
-        override fun computeValue(type: Class<*>): (Any) -> Any? {
-            var current: Class<*>? = type
-            var field: java.lang.reflect.Field? = null
-            while (current != null) {
-                val getter = current.declaredMethods.firstOrNull {
-                    it.name == "getPackageList" && it.parameterCount == 0 && it.returnType.isArray
-                }
-                if (getter != null) {
-                    getter.isAccessible = true
-                    return { getter.invoke(it) }
-                }
-                if (field == null) field = current.declaredFields.firstOrNull { it.name == "mPkgList" || it.name == "pkgList" }
-                current = current.superclass
-            }
-            val packages = field ?: error("No supported process package list")
-            packages.isAccessible = true
-            return { record ->
-                when (val value = packages.get(record)) {
-                    null -> null
-                    is Map<*, *> -> value
-                    else -> reflection.call(value, "getPackageList")
-                }
-            }
-        }
-    }
-
     fun runningProcessAdjs(): Map<String, Int> {
         val service = ams ?: error("No process service")
         return synchronized(service) {
@@ -228,22 +200,9 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
                         // values such as 1001 are normalized below 900 so they stay protected.
                         val adj = if (rawAdj in PermissionPolicy.CACHED_MIN_ADJ..PermissionPolicy.CACHED_MAX_ADJ) rawAdj
                             else minOf(rawAdj, PermissionPolicy.CACHED_MIN_ADJ - 1)
-                        fun recordPkg(pkg: String) {
+                        ProcessPackages.forEach(record, info.packageName) { pkg ->
                             val previous = this[pkg]
                             if (previous == null || adj < previous) this[pkg] = adj
-                        }
-                        recordPkg(info.packageName)
-                        when (val packages = packageLists.get(record.javaClass)(record)) {
-                            is Array<*> -> {
-                                require(packages.size <= 4096)
-                                for (pkg in packages) if (pkg is String) recordPkg(pkg)
-                            }
-                            is Map<*, *> -> {
-                                require(packages.size <= 4096)
-                                for (pkg in packages.keys) if (pkg is String) recordPkg(pkg)
-                            }
-                            null -> Unit
-                            else -> error("Unexpected process package list")
                         }
                     }
                 }
@@ -305,5 +264,75 @@ internal class ProcessPriorityHooks(private val reflection: FrameworkReflection,
         if (uid !in 0 until 100_000 || uid != info.uid || uid in 20_000..29_999) return false
         val isolated = runCatching { isIsolatedUid?.invoke(null, uid) as? Boolean }.getOrNull()
         return !(isolated ?: (uid in 90_000..99_999))
+    }
+}
+
+/** Called under AMS and mProcLock. Only the wrapper's own accessors may read its mutable package map. */
+internal object ProcessPackages {
+    private fun getter(type: Class<*>, names: List<String>, allowMap: Boolean): Method? {
+        var best: Method? = null
+        var priority = names.size
+        var current: Class<*>? = type
+        scan@ while (current != null) {
+            for (method in current.declaredMethods) {
+                val rank = names.indexOf(method.name)
+                if (rank !in 0 until priority || method.parameterCount != 0) continue
+                val result = method.returnType
+                if (Array<Any>::class.java.isAssignableFrom(result) || Collection::class.java.isAssignableFrom(result) ||
+                    (allowMap && Map::class.java.isAssignableFrom(result))) {
+                    best = method
+                    priority = rank
+                    if (rank == 0) break@scan
+                }
+            }
+            current = current.superclass
+        }
+        return best?.apply { isAccessible = true }
+    }
+
+    private val wrapperLists = object : ClassValue<(Any) -> Any?>() {
+        override fun computeValue(type: Class<*>): (Any) -> Any? {
+            val method = getter(type, listOf("getPackageListLocked", "getPackageList", "getPackageNames"), allowMap = true)
+            return { method?.invoke(it) }
+        }
+    }
+
+    private val packageLists = object : ClassValue<(Any) -> Any?>() {
+        override fun computeValue(type: Class<*>): (Any) -> Any? {
+            val method = getter(type, listOf("getPackageList", "getProcessPackageNames"), allowMap = false)
+            if (method != null) return { method.invoke(it) }
+            val field = generateSequence(type) { it.superclass }.firstNotNullOfOrNull { current ->
+                val fields = current.declaredFields
+                fields.firstOrNull { it.name == "mPkgList" } ?: fields.firstOrNull { it.name == "pkgList" }
+            } ?: return { null }
+            field.isAccessible = true
+            return { record ->
+                when (val value = field.get(record)) {
+                    null, is Array<*>, is Collection<*>, is Map<*, *> -> value
+                    else -> wrapperLists.get(value.javaClass)(value)
+                }
+            }
+        }
+    }
+
+    fun read(record: Any): Any? = packageLists.get(record.javaClass)(record)
+
+    inline fun forEach(record: Any, primary: String, visit: (String) -> Unit) {
+        visit(primary)
+        when (val packages = read(record)) {
+            is Array<*> -> {
+                require(packages.size <= 4096)
+                for (pkg in packages) if (pkg is String) visit(pkg)
+            }
+            is Collection<*> -> {
+                require(packages.size <= 4096)
+                for (pkg in packages) if (pkg is String) visit(pkg)
+            }
+            is Map<*, *> -> {
+                require(packages.size <= 4096)
+                for (pkg in packages.keys) if (pkg is String) visit(pkg)
+            }
+            null -> Unit
+        }
     }
 }

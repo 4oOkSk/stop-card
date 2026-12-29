@@ -6,7 +6,6 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
-    <!-- Reads the current VPN owner and network state for the dynamic exception set. -->
 
     <application
         android:name=".StopApp"

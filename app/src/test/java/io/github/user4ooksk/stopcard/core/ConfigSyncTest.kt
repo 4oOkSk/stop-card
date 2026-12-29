@@ -1,14 +1,58 @@
 package io.github.user4ooksk.stopcard.core
 
+import io.github.user4ooksk.stopcard.bridge.ModuleClient
 import io.github.user4ooksk.stopcard.model.ControlResult
 import io.github.user4ooksk.stopcard.module.ModuleProtocol
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ConfigSyncTest {
     private val config = ModuleProtocol.Config(enabled = true, observeOnly = false, configGeneration = 17)
+
+    @Test fun backgroundSyncSkipsOnlyCleanConfirmedWrites() = runBlocking {
+        suspend fun applies(
+            written: ModuleProtocol.Config? = config,
+            connected: ModuleProtocol.ModuleState? = agent(17),
+            sync: ModuleClient.Synchronization = ModuleClient.Synchronization(),
+            dirty: Boolean = false,
+        ): Boolean {
+            var applied = false
+            syncIfNeeded(AtomicBoolean(dirty), sync, written, connected) { applied = true }
+            return applied
+        }
+        assertFalse(applies())
+        assertTrue(applies(written = null))
+        assertTrue(applies(connected = null))
+        assertTrue(applies(connected = agent(16)))
+        assertTrue(applies(connected = agent(17).copy(configLoaded = false)))
+        assertTrue(applies(sync = ModuleClient.Synchronization(pending = true)))
+        assertTrue(applies(sync = ModuleClient.Synchronization(error = "retry")))
+        assertTrue(applies(dirty = true))
+    }
+
+    @Test fun cancelledWriteRestoresDirtyAndRetryPreservesNewChanges() = runBlocking {
+        val dirty = AtomicBoolean(true)
+        val sync = ModuleClient.Synchronization()
+        val cancellation = CancellationException("interrupted")
+        try {
+            syncIfNeeded(dirty, sync, config, agent(17)) {
+                assertFalse(dirty.get())
+                throw cancellation
+            }
+            fail("Expected cancellation")
+        } catch (e: CancellationException) {
+            assertSame(cancellation, e)
+        }
+        assertTrue(dirty.get())
+        syncIfNeeded(dirty, sync, config, agent(17)) { dirty.set(true) }
+        assertTrue(dirty.get())
+        syncIfNeeded(dirty, sync, config, agent(17)) { }
+        assertFalse(dirty.get())
+    }
 
     @Test fun `settings failure after applying room rules keeps reload pending without advancing generation`() = runBlocking {
         var recordedGeneration = 16L
